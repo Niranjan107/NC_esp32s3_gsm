@@ -434,6 +434,9 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
          /* set_store_forward turns OFF the never-lose-a-reading guarantee. It
           * is a per-site installation decision, not a remote one. */
          strcmp(cmd, CMD_SET_STORE_FORWARD) == 0 ||
+         /* set_mode bundles ble_data + store_forward (both above) in one shot,
+          * so it is at least as risky - a per-site decision, BLE/console only. */
+         strcmp(cmd, CMD_SET_MODE) == 0 ||
          /* set_link_mode tears down the link the command arrived on. Sent over
           * MQTT it would cut its own delivery path, and if the new mode cannot
           * connect - wrong WiFi password, no router - the device is left
@@ -750,27 +753,19 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
         }
     }
     /*-------------------------------------------------------------------------
-     * BLE reading delivery - ONE command controls where readings go.
-     * Readings always go to MQTT; this decides the BLE copy and, for "app",
-     * whether they are buffered to flash as well.
+     * BLE reading delivery MODE - decides WHEN the app receives readings.
+     * Independent: it does NOT touch storage (that is set_store_forward) or the
+     * shape (that is set_ble_format). Readings always go to MQTT regardless.
      *
-     *   auto   - BLE readings only while the broker is DOWN (default). Once
-     *            the cloud is carrying them the app stops receiving, so the
-     *            server is not sent the same reading twice. Buffer ON.
-     *   always - both paths at once (behaviour before 2.0.0.1005). Buffer ON.
-     *   app    - BLE always, and the flash buffer OFF. For a site where the
-     *            mobile app is the delivery path: buffering there would fill
-     *            the ~2800-record buffer over a few weeks and then evict in a
-     *            loop, because nothing on this device will ever deliver it.
-     *   off    - never over BLE. Buffer ON.
-     *
-     * "app" is the only mode that touches the buffer, and it is why the buffer
-     * is set here rather than left to a second command: the two are wanted as a
-     * pair, and setting one without the other fails silently.
+     *   auto   - app receives only while the broker is DOWN (default). Once the
+     *            cloud carries them the app stops receiving, so the server is
+     *            not sent the same reading twice.
+     *   always - app always receives (cloud + app at once).
+     *   off    - app never receives readings.
      *
      * Command replies are unaffected and always go over BLE.
      *
-     * JSON: {"command":"set_ble_data","mode":"app"}#
+     * JSON: {"command":"set_ble_data","mode":"auto"}#   (auto|always|off)
      *       {"command":"get_ble_data"}#
      *-----------------------------------------------------------------------*/
     else if (strcmp(cmd, CMD_SET_BLE_DATA) == 0) {
@@ -779,40 +774,17 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
             send_response("set_ble_data", STATUS_ERR, "\"missing mode\"");
         } else {
             uint8_t m;
-            bool buffer_on = true;      /* only "app" turns the buffer off */
             if      (strcmp(mode->valuestring, "auto")   == 0) m = BLE_DATA_AUTO;
             else if (strcmp(mode->valuestring, "always") == 0) m = BLE_DATA_ALWAYS;
             else if (strcmp(mode->valuestring, "off")    == 0) m = BLE_DATA_OFF;
-            else if (strcmp(mode->valuestring, "app")    == 0) {
-                m = BLE_DATA_ALWAYS;
-                buffer_on = false;
-            }
             else {
                 send_response("set_ble_data", STATUS_ERR, "\"invalid mode\"");
                 goto ble_data_done;
             }
-            config_set_store_forward(buffer_on);
-
-            /* Turning the buffer off strands whatever is already in it: with
-             * no buffering there is no flush loop pass that will ever clear
-             * those files, so they would sit in flash forever. Delete the
-             * DATA only - meter/printer/WiFi configuration is untouched. */
-            unsigned long cleared = 0;
-#ifdef CONFIG_NCLE_MQTT_ENABLE
-            if (!buffer_on) {
-                cleared = (unsigned long)sf_clear_all();
-                ESP_LOGW(TAG, "Buffer disabled -> cleared %lu stranded reading(s)",
-                         cleared);
-            }
-#endif
-
             if (config_set_ble_data_mode(m) == ESP_OK) {
-                static char bd[104];
-                snprintf(bd, sizeof(bd),
-                         "{\"mode\":\"%s\",\"store_forward\":%s,\"cleared\":%lu}",
-                         mode->valuestring, buffer_on ? "true" : "false", cleared);
-                ESP_LOGW(TAG, "BLE reading delivery '%s' (buffer %s)",
-                         mode->valuestring, buffer_on ? "on" : "OFF");
+                static char bd[64];
+                snprintf(bd, sizeof(bd), "{\"mode\":\"%s\"}", mode->valuestring);
+                ESP_LOGW(TAG, "BLE reading delivery '%s'", mode->valuestring);
                 send_response("set_ble_data_success", STATUS_OK, bd);
             } else {
                 send_response("set_ble_data", STATUS_ERR, "\"save failed\"");
@@ -821,44 +793,168 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
     ble_data_done: ;
     }
     /*-------------------------------------------------------------------------
-     * Store-and-forward on/off
-     * OFF only for a site that will never have WiFi, where the mobile app is
-     * the delivery path. Buffering there fills the ~2800-record buffer over a
-     * few weeks and then evicts in a loop for no benefit.
+     * Store-and-forward mode - what to do with a reading while the broker is
+     * DOWN. Independent of the BLE format and mode.
+     *   "app"   - app receiving -> don't store (app delivers it); no app -> store
+     *   "flash" - always store (connector guarantees the cloud)
+     *   "off"   - never store; also clears any stranded buffered data
      *
-     * Leave it ON anywhere WiFi exists, even intermittently - it is what makes
-     * a reading survive an outage.
-     *
-     * JSON: {"command":"set_store_forward","enable":0}#
+     * JSON: {"command":"set_store_forward","mode":"app"}#   (off|flash|app)
+     *       {"command":"set_store_forward","enable":1}#     (legacy: 1=flash,0=off)
      *-----------------------------------------------------------------------*/
     else if (strcmp(cmd, CMD_SET_STORE_FORWARD) == 0) {
+        cJSON *mode   = cJSON_GetObjectItem(root, "mode");
         cJSON *enable = cJSON_GetObjectItem(root, "enable");
-        if (enable == NULL) {
-            send_response("set_store_forward", STATUS_ERR, "\"missing enable\"");
-        } else {
+        int m = -1;
+        if (cJSON_IsString(mode)) {
+            if      (strcmp(mode->valuestring, "off")   == 0) m = SF_OFF;
+            else if (strcmp(mode->valuestring, "flash") == 0) m = SF_FLASH;
+            else if (strcmp(mode->valuestring, "app")   == 0) m = SF_APP;
+        } else if (enable != NULL) {        /* legacy on/off */
             bool on = cJSON_IsBool(enable) ? cJSON_IsTrue(enable)
                                            : (enable->valueint != 0);
-            if (config_set_store_forward(on) == ESP_OK) {
-                ESP_LOGW(TAG, "Store-and-forward %s", on ? "ENABLED" : "DISABLED");
-                send_response("set_store_forward_success", STATUS_OK,
-                              on ? "{\"store_forward\":true}"
-                                 : "{\"store_forward\":false}");
+            m = on ? SF_FLASH : SF_OFF;
+        }
+        if (m < 0) {
+            send_response("set_store_forward", STATUS_ERR, "\"missing/invalid mode\"");
+        } else {
+            /* Turning storage OFF strands whatever is already buffered (nothing
+             * would ever flush it) - clear the DATA (never ma/wm/printer/WiFi
+             * config) so it does not sit in flash forever. */
+            unsigned long cleared = 0;
+#ifdef CONFIG_NCLE_MQTT_ENABLE
+            if (m == SF_OFF) {
+                cleared = (unsigned long)sf_clear_all();
+            }
+#endif
+            if (config_set_store_forward((uint8_t)m) == ESP_OK) {
+                static char r[96];
+                snprintf(r, sizeof(r),
+                         "{\"store_forward\":\"%s\",\"cleared\":%lu}",
+                         config_store_forward_name((uint8_t)m), cleared);
+                ESP_LOGW(TAG, "Store-and-forward mode '%s' (cleared %lu stranded)",
+                         config_store_forward_name((uint8_t)m), cleared);
+                send_response("set_store_forward_success", STATUS_OK, r);
             } else {
                 send_response("set_store_forward", STATUS_ERR, "\"save failed\"");
             }
         }
     }
     else if (strcmp(cmd, CMD_GET_BLE_DATA) == 0) {
-        /* Report "app" rather than "always" when the buffer is also off, so
-         * what comes back matches what was set. */
-        uint8_t bd_m = config_get_ble_data_mode();
-        bool    sf_o = config_get_store_forward();
-        const char *name = (bd_m == BLE_DATA_ALWAYS && !sf_o)
-                               ? "app" : config_ble_data_mode_name(bd_m);
-        static char bd[80];
-        snprintf(bd, sizeof(bd), "{\"mode\":\"%s\",\"store_forward\":%s}",
-                 name, sf_o ? "true" : "false");
+        static char bd[96];
+        snprintf(bd, sizeof(bd), "{\"mode\":\"%s\",\"store_forward\":\"%s\"}",
+                 config_ble_data_mode_name(config_get_ble_data_mode()),
+                 config_store_forward_name(config_get_store_forward()));
         send_response("get_ble_data", STATUS_OK, bd);
+    }
+    /*-------------------------------------------------------------------------
+     * BLE data FORMAT - raw (separate ma/wm) vs mqtt (merged, like the cloud).
+     *
+     * JSON: {"command":"set_ble_format","format":"raw"|"mqtt"}#
+     *       {"command":"get_ble_format"}#
+     *-----------------------------------------------------------------------*/
+    else if (strcmp(cmd, CMD_SET_BLE_FORMAT) == 0) {
+        cJSON *fmt = cJSON_GetObjectItem(root, "format");
+        if (!cJSON_IsString(fmt)) {
+            send_response("set_ble_format", STATUS_ERR, "\"missing format\"");
+        } else if (strcmp(fmt->valuestring, "raw") == 0 ||
+                   strcmp(fmt->valuestring, "mqtt") == 0) {
+            uint8_t f = (strcmp(fmt->valuestring, "mqtt") == 0) ? BLE_FMT_MQTT
+                                                                : BLE_FMT_RAW;
+            if (config_set_ble_format(f) == ESP_OK) {
+                char r[48];
+                snprintf(r, sizeof(r), "{\"format\":\"%s\"}",
+                         config_ble_format_name(f));
+                send_response("set_ble_format_success", STATUS_OK, r);
+            } else {
+                send_response("set_ble_format", STATUS_ERR, "\"save failed\"");
+            }
+        } else {
+            send_response("set_ble_format", STATUS_ERR, "\"invalid format\"");
+        }
+    }
+    else if (strcmp(cmd, CMD_GET_BLE_FORMAT) == 0) {
+        char r[48];
+        snprintf(r, sizeof(r), "{\"format\":\"%s\"}",
+                 config_ble_format_name(config_get_ble_format()));
+        send_response("get_ble_format", STATUS_OK, r);
+    }
+    /*-------------------------------------------------------------------------
+     * Product-mode profile - one command sets format + ble_data + store_forward
+     * to a known combo (and reports exactly what it set). The three settings
+     * stay independently overridable afterward.
+     *   clv4 - format=raw,  ble_data=always, store_forward=off (clears buffer)
+     *   wifi - format=mqtt, ble_data=auto,   store_forward=app
+     *   gsm  - the same settings as wifi (the default)
+     *
+     * Delivery settings only: it does not switch the radio, set_link_mode does.
+     *
+     * JSON: {"command":"set_mode","mode":"gsm"}#   (clv4|wifi|gsm)
+     *-----------------------------------------------------------------------*/
+    else if (strcmp(cmd, CMD_SET_MODE) == 0) {
+        cJSON *mode = cJSON_GetObjectItem(root, "mode");
+        if (!cJSON_IsString(mode)) {
+            send_response("set_mode", STATUS_ERR, "\"missing mode\"");
+        } else {
+            uint8_t prof, fmt, bd, sf;
+            if (strcmp(mode->valuestring, "clv4") == 0) {
+                prof = MODE_PROFILE_CLV4;
+                fmt = BLE_FMT_RAW;  bd = BLE_DATA_ALWAYS; sf = SF_OFF;
+            } else if (strcmp(mode->valuestring, "wifi") == 0) {
+                prof = MODE_PROFILE_WIFI;
+                fmt = BLE_FMT_MQTT; bd = BLE_DATA_AUTO;   sf = SF_APP;
+            } else if (strcmp(mode->valuestring, "gsm") == 0) {
+                prof = MODE_PROFILE_GSM;
+                fmt = BLE_FMT_MQTT; bd = BLE_DATA_AUTO;   sf = SF_APP;
+            } else {
+                send_response("set_mode", STATUS_ERR, "\"invalid mode\"");
+                goto set_mode_done;
+            }
+            unsigned long cleared = 0;
+#ifdef CONFIG_NCLE_MQTT_ENABLE
+            if (sf == SF_OFF) {
+                cleared = (unsigned long)sf_clear_all();
+            }
+#endif
+            config_set_mode_profile(prof);
+            config_set_ble_format(fmt);
+            config_set_ble_data_mode(bd);
+            config_set_store_forward(sf);
+            static char r[176];
+            snprintf(r, sizeof(r),
+                     "{\"mode\":\"%s\",\"format\":\"%s\",\"ble_data\":\"%s\","
+                     "\"store_forward\":\"%s\",\"cleared\":%lu}",
+                     mode->valuestring, config_ble_format_name(fmt),
+                     config_ble_data_mode_name(bd),
+                     config_store_forward_name(sf), cleared);
+            ESP_LOGW(TAG, "Mode '%s' applied (format=%s ble_data=%s store_forward=%s)",
+                     mode->valuestring, config_ble_format_name(fmt),
+                     config_ble_data_mode_name(bd), config_store_forward_name(sf));
+            send_response("set_mode_success", STATUS_OK, r);
+        }
+    set_mode_done: ;
+    }
+    /* All three delivery settings in one line + the profile name. wifi and gsm
+     * share their settings, so which of the two is reported comes from what
+     * set_mode stored; "custom" means a setting was changed by hand since. */
+    else if (strcmp(cmd, CMD_GET_MODE) == 0) {
+        uint8_t fmt = config_get_ble_format();
+        uint8_t bd  = config_get_ble_data_mode();
+        uint8_t sf  = config_get_store_forward();
+        uint8_t prof = config_get_mode_profile();
+        const char *profile = "custom";
+        if (fmt == BLE_FMT_RAW && bd == BLE_DATA_ALWAYS && sf == SF_OFF) {
+            profile = "clv4";
+        } else if (fmt == BLE_FMT_MQTT && bd == BLE_DATA_AUTO && sf == SF_APP) {
+            profile = (prof == MODE_PROFILE_WIFI) ? "wifi" : "gsm";
+        }
+        static char r[176];
+        snprintf(r, sizeof(r),
+                 "{\"mode\":\"%s\",\"format\":\"%s\",\"ble_data\":\"%s\","
+                 "\"store_forward\":\"%s\"}",
+                 profile, config_ble_format_name(fmt),
+                 config_ble_data_mode_name(bd), config_store_forward_name(sf));
+        send_response("get_mode", STATUS_OK, r);
     }
     else if (strcmp(cmd, CMD_FOTA_ROLLBACK) == 0) {
 /* Same as fota_start above: FOTA arrives with application/ in Step 4. */
@@ -1485,18 +1581,17 @@ static void process_diag(void)
     // the app stops receiving readings as soon as the broker connects. Without
     // it, "the app shows nothing" is indistinguishable from a fault.
     // "always" with the buffer off is the "app" mode - report it as it was set.
-    uint8_t bd_mode = config_get_ble_data_mode();
-    bool    sf_on   = config_get_store_forward();
-    const char *bd_name = (bd_mode == BLE_DATA_ALWAYS && !sf_on)
-                              ? "app" : config_ble_data_mode_name(bd_mode);
+    const char *bd_name = config_ble_data_mode_name(config_get_ble_data_mode());
+    const char *sf_name = config_store_forward_name(config_get_store_forward());
     static char diag_buf[RESPONSE_BUF_SIZE + 512];
     int len = snprintf(diag_buf, sizeof(diag_buf),
              "{\"device\":\"diag\",\"device_id\":\"%012llx\",\"link\":\"%s\","
-             "\"%s\":%s,\"mqtt\":%s,\"ble_data\":\"%s\","
-             "\"store_forward\":%s,\"config\":%s}\n",
+             "\"%s\":%s,\"mqtt\":%s,\"ble_data\":\"%s\",\"ble_format\":\"%s\","
+             "\"store_forward\":\"%s\",\"config\":%s}\n",
              (unsigned long long)get_unique_id(), link_name,
              link_name, link_json, mqtt_json, bd_name,
-             sf_on ? "true" : "false", cfg_json);
+             config_ble_format_name(config_get_ble_format()),
+             sf_name, cfg_json);
 
     // Output to USB console
     printf("%s", diag_buf);

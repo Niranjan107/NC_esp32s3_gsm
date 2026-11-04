@@ -43,6 +43,7 @@
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 
@@ -323,7 +324,9 @@ static bool ble_readings_enabled(void)
 
 static void wm_ble_data_callback(const char *json_data, size_t len)
 {
-    if (ble_readings_enabled()) {
+    // Raw WM over BLE only in RAW format: in MQTT format the weight is merged
+    // into the MA message instead.
+    if (ble_readings_enabled() && config_get_ble_format() == BLE_FMT_RAW) {
         ble_spp_output_callback(json_data, (unsigned int)len);
     }
     // The WM weight is merged into the MA message on the MQTT side (see
@@ -501,7 +504,10 @@ static void gsm_ble_status_callback(const gsm_status_t *s, void *ctx)
  */
 static void ma_ble_data_callback(const char *json_data, int len)
 {
-    if (ble_readings_enabled()) {
+    // RAW format: the app gets the raw MA message here. MQTT format: it gets the
+    // MERGED message from mqtt_svc_publish_data() via ble_live_merged below, so
+    // BLE and the cloud are byte-identical.
+    if (ble_readings_enabled() && config_get_ble_format() == BLE_FMT_RAW) {
         ble_spp_output_callback(json_data, (unsigned int)len);
     }
 
@@ -517,6 +523,38 @@ static void ma_ble_data_callback(const char *json_data, int len)
     mqtt_svc_publish_data(json_data, len);
 #endif
 }
+
+#ifdef CONFIG_NCLE_MQTT_ENABLE
+/* MQTT-format BLE feed: the merged reading, gated on ble_data_mode the same as
+ * the raw feed. */
+static void ble_live_merged(const char *json, int len)
+{
+    if (ble_readings_enabled()) {
+        ble_spp_output_callback(json, (unsigned int)len);
+    }
+}
+
+/* "Is the app a delivery path right now?" - it has ENABLED NOTIFICATIONS, then
+ * settled for APP_RELAY_SETTLE_MS, AND is set to receive readings. A client is
+ * "connected" ~500 ms before it writes the CCCD and anything sent in that window
+ * is lost, so until both hold readings are stored, then drained once it is
+ * ready. Called only from the mqtt_svc task, so the static is single-threaded. */
+#define APP_RELAY_SETTLE_MS 1000
+static bool app_receiving(void)
+{
+    static int64_t enabled_since = 0;
+    if (!ble_spp_notify_enabled()) {
+        enabled_since = 0;              /* reset on disconnect / notify off */
+        return false;
+    }
+    int64_t now = esp_timer_get_time();
+    if (enabled_since == 0) {
+        enabled_since = now;            /* notifications just came on */
+    }
+    bool settled = (now - enabled_since) >= (APP_RELAY_SETTLE_MS * 1000);
+    return settled && ble_readings_enabled();
+}
+#endif
 #endif
 
 // ============================================================================
@@ -1392,6 +1430,19 @@ void app_main(void)
 
     // Route cloud commands (clv4/<id>/cmd) into the shared command parser.
     mqtt_svc_set_cmd_callback(mqtt_command_handler);
+#ifdef CONFIG_BLE_SPP_ENABLED
+    // Merged readings and the backlog to the app, and whether it is a live path.
+    mqtt_svc_set_ble_live_fn(ble_live_merged);
+    mqtt_svc_set_app_present_fn(app_receiving);
+#endif
+
+    // Show the active delivery settings on boot, so a tester can read the mode
+    // straight off the log without sending get_mode.
+    ESP_LOGI(TAG, "Delivery settings: profile=%s format=%s ble_data=%s store_forward=%s",
+             config_mode_profile_name(config_get_mode_profile()),
+             config_ble_format_name(config_get_ble_format()),
+             config_ble_data_mode_name(config_get_ble_data_mode()),
+             config_store_forward_name(config_get_store_forward()));
 
     esp_err_t mqtt_ret = mqtt_svc_start();
     if (mqtt_ret != ESP_OK) {

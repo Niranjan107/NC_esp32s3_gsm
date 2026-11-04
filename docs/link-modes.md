@@ -204,13 +204,9 @@ mode, this is the first thing that would break.
 server confirms it. That holds on either link, unchanged — the application layer
 asks only "can I send?" and never learns which radio answered.
 
-**The offline rule.** With no link up, readings go to the app over BLE and are
-*not* buffered — the app owns delivery from there. That applies in off mode and
-during any outage, on either link.
-
-The one exception is `ble_data=off`: nothing goes to the phone, so with the
-link down the reading is stored anyway and sent when the link returns. In
-`link_mode=off` nothing is ever stored, whatever `ble_data` says.
+**Delivery settings.** `set_mode` (`gsm`, `wifi` or `clv4`) is separate from the
+link mode. It decides where readings go, not which radio runs, so changing one
+never changes the other.
 
 ### Where readings go — full table
 
@@ -222,41 +218,45 @@ link down the reading is stored anyway and sent when the link returns. In
 | `wifi` | off | on | on | via router |
 | `off` | off | off | on | none |
 
-**`set_ble_data`** in `gsm` or `wifi` mode:
+**Where a reading goes** is decided by three settings, each doing one job:
 
-| ble_data | Internet + broker up | Internet up, broker down | Internet down |
+| Setting | Decides | Values |
+|---|---|---|
+| `set_ble_format` | the **shape** of readings sent to the phone | `mqtt` *(default)*: the same merged message the server gets, with the weight inside and no separate WM stream. `raw`: separate `ma` and continuous `wm` messages |
+| `set_ble_data` | **when** the phone gets readings | `auto` *(default)*: only while the broker is unreachable. `always`: every reading. `off`: never |
+| `set_store_forward` | **what is stored** while the broker is down | `app` *(default)*: phone receiving, don't store; no phone, store. `flash`: always store. `off`: never store, and delete anything stored |
+
+**Flash, in `gsm` or `wifi` link mode:**
+
+| store_forward | Broker up | Broker down, phone receiving | Broker down, no phone |
 |---|---|---|---|
-| `auto` *(default)* | BLE ⛔ · Flash ✅ | BLE ✅ · Flash ✅ | BLE ✅ · Flash ⛔ |
-| `always` | BLE ✅ · Flash ✅ | BLE ✅ · Flash ✅ | BLE ✅ · Flash ⛔ |
-| `app` | BLE ✅ · Flash ⛔ | BLE ✅ · Flash ⛔ | BLE ✅ · Flash ⛔ |
-| `off` | BLE ⛔ · Flash ✅ | BLE ⛔ · Flash ✅ | BLE ⛔ · Flash ✅ |
+| `app` *(default)* | stored, deleted on the broker's acknowledgement | not stored, the phone has it | **stored**, sent when a path returns |
+| `flash` | stored, deleted on acknowledgement | stored | stored |
+| `off` | sent directly, not stored | not stored | **not stored, lost** |
 
-**`set_ble_data`** in `link_mode=off`:
+"Broker down" includes the internet being down: it makes no difference which one failed. "Phone receiving" means notifications are on and `ble_data` allows readings, so with `ble_data=off` a reading is stored even with a phone connected.
 
-| ble_data | BLE | Flash |
+**In `store_forward=app`, stored readings go to whichever path returns first.** With the broker up they are sent to it and deleted on its acknowledgement. With the broker down and a phone receiving, they go to the phone oldest-first and are deleted straight after sending, because BLE has no acknowledgement.
+
+**`link_mode=off` never stores**, whatever these settings say: there is no internet, so nothing could deliver it. A reading taken with no phone connected is lost. `link_mode=off` + `ble_data=off` gives the board no delivery path at all, so it is not a configuration to deploy.
+
+**`set_mode`** sets all three in one command. It changes delivery settings only and does not switch the radio: `set_link_mode` does that.
+
+| mode | format | ble_data | store_forward | For |
+|---|---|---|---|---|
+| `gsm` *(default)* | `mqtt` | `auto` | `app` | A device reaching the server over GSM |
+| `wifi` | `mqtt` | `auto` | `app` | The same settings, for a device on WiFi |
+| `clv4` | `raw` | `always` | `off` | The phone is the only delivery path. **Deletes any stored readings** |
+
+The choice is saved and survives a reboot. A device with no choice saved is in `gsm` mode, and that includes one updated from older firmware, unless storage had been turned off on it.
+
+| Site | link_mode | set_mode |
 |---|---|---|
-| `auto` / `always` / `app` | ✅ | ⛔ |
-| `off` | ⛔ | ⛔ |
+| Normal, has a SIM | `gsm` | `gsm` |
+| SIM failed, has WiFi | `wifi` | `wifi` |
+| No network ever, phone is the only path | `off` | `clv4` |
 
-The rules behind it:
-
-- **Flash** follows the internet: up → stored, deleted on the broker's
-  acknowledgement; down → not stored, the app owns delivery.
-- **Exception:** with `ble_data=off` nothing goes to the phone, so the reading
-  is stored even with the internet down — flash is its only copy.
-- **`link_mode=off`** never stores: no internet, ever, so nothing could deliver it.
-- `app` turns storage off permanently by changing `store_forward`.
-- `link_mode=off` + `ble_data=off` gives the board no delivery path at all — not
-  a configuration to deploy.
-
-| Site | link_mode | ble_data |
-|---|---|---|
-| Normal, has a SIM | `gsm` | `auto` |
-| SIM failed, has WiFi | `wifi` | `auto` |
-| Operator needs live readings on the phone | `gsm` | `always` |
-| Server only, no phone access | `gsm` | `off` |
-| No network ever, phone is the only path | `off` | `auto` |
-
+For a site in between, change the single setting after `set_mode`: `set_ble_data` to `always` for live readings on the phone, or `off` for server only. `get_mode` then reports `custom`.
 
 **BLE.** Unaffected in all three modes.
 

@@ -78,19 +78,52 @@ extern "C" {
 #define BLE_DATA_OFF                2
 #define DEFAULT_BLE_DATA_MODE       BLE_DATA_AUTO
 
-// Store-and-forward: buffer every MA reading to flash and delete it only once
-// the broker has acknowledged it.
+// BLE data FORMAT - the shape of readings sent over BLE (independent of the
+// mode above, which only decides whether they are sent at all).
+//   RAW  - separate {"device":"ma"...} and continuous {"device":"wm"...}
+//          messages, exactly as they come off the UARTs.
+//   MQTT - the same merged shape the cloud gets: the settled WM weight folded
+//          into the MA message as "wm" (via wm_capture), and no separate WM
+//          stream. Lets the app relay readings to the server byte-identical to
+//          MQTT, and lets the flash backlog replay to the app cleanly.
+// Trade-off: MQTT format drops the live WM tick stream over BLE.
+#define BLE_FMT_RAW                 0
+#define BLE_FMT_MQTT                1
+#ifdef CONFIG_NCLE_BLE_DATA_FORMAT_MQTT
+#define DEFAULT_BLE_DATA_FORMAT     BLE_FMT_MQTT
+#else
+#define DEFAULT_BLE_DATA_FORMAT     BLE_FMT_RAW
+#endif
+
+// Store-and-forward MODE: what to do with a reading while the broker is DOWN.
+// Buffered readings are flushed to the cloud on reconnect and deleted only
+// after the broker's PUBACK. Independent of the BLE format and mode.
 //
-// ON (default) - the reliability guarantee. A reading survives a WiFi outage,
-//                a dead-looking link, and a power cut.
-// OFF          - for a site that will NEVER have WiFi, where the mobile app is
-//                the only delivery path. Buffering there just fills the ~2800
-//                record buffer over a few weeks and then evicts in a loop.
+//   APP (default) - broker down + app receiving -> DON'T store (the app carries
+//                   it to the server, so the connector keeps no copy and the
+//                   server is not sent it twice). Broker down + no app -> store.
+//   FLASH         - ALWAYS store when the broker is down (ignores the app). The
+//                   connector guarantees cloud delivery itself.
+//   OFF           - NEVER store. For a site with no internet at all, where the
+//                   app is the only delivery path. Turning it off also clears
+//                   any stranded buffered data.
 //
-// Turn this off ONLY for a permanently app-only site. At a site with
-// intermittent WiFi it would discard readings during exactly the outages the
-// buffer exists to cover.
-#define DEFAULT_STORE_FORWARD       true
+// Whatever this says, link_mode=off never stores: no internet, ever.
+#define SF_OFF                      0
+#define SF_FLASH                    1
+#define SF_APP                      2
+#define DEFAULT_STORE_FORWARD       SF_APP
+
+// Product-mode profile, set by set_mode. A shortcut for the three delivery
+// settings above - it does NOT choose the radio (that is link_mode below).
+//   CLV4 - format=raw,  ble_data=always, store_forward=off
+//   WIFI - format=mqtt, ble_data=auto,   store_forward=app
+//   GSM  - the same settings as WIFI. The default.
+// WIFI and GSM cannot be told apart from the settings, so the name is stored.
+#define MODE_PROFILE_CLV4           0
+#define MODE_PROFILE_WIFI           1
+#define MODE_PROFILE_GSM            2
+#define DEFAULT_MODE_PROFILE        MODE_PROFILE_GSM
 
 // Which connectivity stack is running. Exactly one, ever.
 //
@@ -123,8 +156,10 @@ typedef struct {
     uart_port_config_t printer_config;  // Printer config
     char device_name[32];               // BLE device name
     uint8_t ble_data_mode;              // BLE_DATA_AUTO / _ALWAYS / _OFF
-    bool store_forward;                 // buffer readings to flash (default on)
+    uint8_t store_forward;              // SF_OFF / SF_FLASH / SF_APP (default SF_APP)
     uint8_t link_mode;                  // LINK_MODE_GSM / _WIFI / _OFF
+    uint8_t ble_data_format;            // BLE_FMT_RAW / _MQTT
+    uint8_t mode_profile;               // MODE_PROFILE_CLV4 / _WIFI / _GSM
 } device_config_t;
 
 // Global device configuration (extern)
@@ -141,9 +176,21 @@ esp_err_t config_set_ble_data_mode(uint8_t mode);
 uint8_t   config_get_ble_data_mode(void);
 const char *config_ble_data_mode_name(uint8_t mode);
 
-// Store-and-forward on/off (off only for permanently app-only sites)
-esp_err_t config_set_store_forward(bool enable);
-bool      config_get_store_forward(void);
+// Store-and-forward mode (SF_OFF / SF_FLASH / SF_APP)
+esp_err_t config_set_store_forward(uint8_t mode);
+uint8_t   config_get_store_forward(void);
+const char *config_store_forward_name(uint8_t mode);
+
+// BLE data format (BLE_FMT_RAW / _MQTT)
+esp_err_t config_set_ble_format(uint8_t format);
+uint8_t   config_get_ble_format(void);
+const char *config_ble_format_name(uint8_t format);
+
+// Product-mode profile last chosen with set_mode (MODE_PROFILE_*). Only records
+// the name - set_mode applies the settings it stands for.
+esp_err_t config_set_mode_profile(uint8_t profile);
+uint8_t   config_get_mode_profile(void);
+const char *config_mode_profile_name(uint8_t profile);
 
 // Which connectivity stack runs (LINK_MODE_GSM / _WIFI / _OFF).
 // Setting this only records the choice - link_mode_switch() does the work of

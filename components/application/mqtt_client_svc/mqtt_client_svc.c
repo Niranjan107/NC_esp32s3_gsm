@@ -22,12 +22,14 @@
 #include "store_forward.h"        /* offline buffer (LittleFS) */
 #include "wm_capture.h"           /* merge settled WM weight into the MA message */
 
-/* Store-and-forward on/off, from base's `config`. Forward-declared rather than
- * including device_config.h, which pulls in the UART port types this layer has
- * no business knowing about. */
-bool config_get_store_forward(void);
-uint8_t config_get_ble_data_mode(void);
-#define BLE_DATA_MODE_OFF 2   /* mirrors BLE_DATA_OFF in device_config.h */
+/* Settings from base's `config`. Forward-declared rather than including
+ * device_config.h, which pulls in the UART port types this layer has no business
+ * knowing about. */
+uint8_t config_get_store_forward(void);
+uint8_t config_get_ble_format(void);
+#define BLE_FMT_MQTT      1   /* mirrors BLE_FMT_MQTT in device_config.h */
+#define SF_OFF            0   /* mirrors SF_OFF   in device_config.h */
+#define SF_APP            2   /* mirrors SF_APP   in device_config.h */
 
 /* From the `common` component (MAC-based device id). Forward-declared rather
  * than including common.h, whose include guard collides with a header pulled
@@ -76,6 +78,14 @@ static esp_mqtt_client_handle_t s_client = NULL;
 static volatile bool s_connected = false;
 static mqtt_cmd_cb_t s_cmd_cb = NULL;
 
+/* BLE feed for merged readings, registered by main.c. Used for live readings in
+ * `mqtt` BLE format, and for the backlog in store_forward "app" mode. */
+static void (*s_ble_live)(const char *json, int len) = NULL;
+
+/* "Is a BLE app connected AND receiving readings right now?" Registered by
+ * main.c. NULL -> no app path. */
+static bool (*s_app_present)(void) = NULL;
+
 /* Diagnostics counters (read by the BLE `diag` command in a later step). */
 static volatile uint32_t s_published = 0;   /* readings actually sent to broker */
 static volatile uint32_t s_dropped   = 0;   /* readings not sent (offline/queue full) */
@@ -120,6 +130,8 @@ static EventGroupHandle_t s_sf_evt = NULL;
 static volatile int s_sf_pending_msgid = -1;
 
 void mqtt_svc_set_cmd_callback(mqtt_cmd_cb_t cb) { s_cmd_cb = cb; }
+void mqtt_svc_set_ble_live_fn(void (*fn)(const char *json, int len)) { s_ble_live = fn; }
+void mqtt_svc_set_app_present_fn(bool (*fn)(void)) { s_app_present = fn; }
 bool mqtt_svc_is_connected(void) { return s_connected; }
 const char *mqtt_svc_broker_uri(void) { return NCLE_MQTT_URI; }
 
@@ -271,42 +283,16 @@ static void mqtt_task(void *arg)
             bool is_ma = (msg.len >= 14 &&
                           memcmp(msg.data, "{\"device\":\"ma\"", 14) == 0);
 
-            /* Buffer only when the cloud is actually wanted here.
-             *
-             * net_link_is_provisioned() is "have credentials been entered",
-             * NOT "is the link up". A site whose WiFi is merely down must keep
-             * buffering - that outage is exactly what the buffer is for. A site
-             * that was never given an SSID is app-only, and buffering there
-             * would fill the ~2800-record buffer over a few weeks and then
-             * evict in a loop for nothing.
-             *
-             * config_get_store_forward() stays as a manual override for a site
-             * that needs the opposite of the default.
-             *
-             * When not buffering, the else-branch below publishes if the broker
-             * is up and drops if it is not - the app already has the reading. */
-            /* Store only while the reading has somewhere else to go.
-             *
-             * net_link_is_up() is the whole six-stage GSM chain in one call -
-             * modem, SIM, signal, registration, IP, traffic. If it is up and we
-             * are here, the reading could not be delivered for some other
-             * reason (broker down, certificate, credentials), and it must be
-             * kept until the broker returns.
-             *
-             * If the link is DOWN, the BLE feed is open and the app is
-             * receiving the reading, exactly as the pre-GSM CLV4 behaved: the
-             * connector hands it over and the app owns delivery from there.
-             * Buffering as well would have the server receive the same reading
-             * twice - once forwarded by the app, once flushed from flash when
-             * the SIM is replaced - and over a long outage that is the whole
-             * ~2500-record buffer.
-             *
-             * EXCEPTION - ble_data "off": the app never receives readings, so
-             * skipping the buffer would leave a reading taken with the link
-             * down visible NOWHERE. In "off" the flash is the only copy, so it
-             * is buffered whether the link is up or not. No duplicate can
-             * arise either: nothing went over BLE, so nothing can be forwarded.
-             * (Same rule as the WiFi product - see its copy of this file.)
+            /* STORAGE decision - driven by the store-and-forward MODE, the broker
+             * state, and whether an app is receiving. The BLE FORMAT plays no role
+             * (it only changes the shape sent to the app).
+             *   SF_OFF   - never buffer
+             *   SF_FLASH - always buffer (flash-first when online)
+             *   SF_APP   - the same, except broker DOWN + app receiving -> skip
+             *              storing: the app carries it to the server, so the
+             *              connector keeps no copy and the server is not sent it
+             *              twice. With no app it is stored, never lost - which is
+             *              the normal case for a GSM device with no phone nearby.
              *
              * ...unless every link is switched OFF, which on this product is
              * link_mode=off: no internet, ever. Buffering there would fill the
@@ -316,19 +302,19 @@ static void mqtt_task(void *arg)
              * connectivity components exist. (An earlier version asked whether
              * any link was REGISTERED - wrong, because registration is
              * permanent: a device that booted in gsm and was switched to off
-             * still has GSM in the table. Hardware test caught it.)
-             *
-             * KNOWN GAP, accepted deliberately: link down, BLE feed open, and
-             * NO phone listening - the reading is neither sent nor stored.
-             * Revisit if field use shows readings taken with no app connected. */
-            bool ble_gets_it = (config_get_ble_data_mode() != BLE_DATA_MODE_OFF);
-            bool have_a_link = net_link_any_enabled();
-            bool want_buffer = ble_gets_it
-                             ? (net_link_is_provisioned() && net_link_is_up())
-                             : have_a_link;
+             * still has GSM in the table. Hardware test caught it.) */
+            uint8_t sf_mode = config_get_store_forward();
+            bool    app_rx  = s_app_present && s_app_present();
+            bool    want_buffer;
+            if (sf_mode == SF_OFF || !net_link_any_enabled()) {
+                want_buffer = false;
+            } else if (s_connected) {
+                want_buffer = true;                       /* flash-first guarantee */
+            } else {
+                want_buffer = !(sf_mode == SF_APP && app_rx);
+            }
 
-            if (is_ma && sf_available() && config_get_store_forward() &&
-                want_buffer) {
+            if (is_ma && sf_available() && want_buffer) {
                 /* EVERY MA reading goes to flash first - online or not - and is
                  * delivered by the flush loop below, which removes the file only
                  * after the broker's PUBACK.
@@ -379,18 +365,13 @@ static void mqtt_task(void *arg)
                         ESP_LOGW(TAG, "Publish REJECTED by client, dropped reading (dropped=%lu)",
                                  (unsigned long)s_dropped);
                     }
-                } else if (is_ma && !net_link_is_up() && ble_gets_it) {
-                    /* Link down with the BLE feed open: the app has this
-                     * reading (see the buffering comment above). Not a loss, so
-                     * it is counted separately and logged calmly - a "dropped"
-                     * warning here would have the operator chasing a fault that
-                     * is really the designed hand-off to the app.
-                     *
-                     * ble_data "off" is excluded deliberately: with BLE
-                     * silent nothing received the reading, and the else below
-                     * is right to call that a drop rather than a hand-off. */
+                } else if (is_ma && app_rx) {
+                    /* Broker down and the app is receiving: the app has this
+                     * reading. Not a loss, so it is counted separately and logged
+                     * calmly - a "dropped" warning here would have the operator
+                     * chasing a fault that is really the designed hand-off. */
                     s_to_app++;
-                    ESP_LOGI(TAG, "Link down - reading handed to the app over BLE (app=%lu)",
+                    ESP_LOGI(TAG, "Broker down - reading delivered to the app over BLE (app=%lu)",
                              (unsigned long)s_to_app);
                 } else {
                     s_dropped++;
@@ -423,6 +404,22 @@ static void mqtt_task(void *arg)
                     }
                 }
                 /* mid < 0 -> publish failed (disconnected); retry next loop */
+            }
+        }
+        /* Backlog -> app over BLE, ONLY in store_forward "app" mode, where the app
+         * is the delivery path while the broker is down. Readings stored while it
+         * was away go to it oldest-first. BLE has no ACK, so the record is deleted
+         * right after sending; deleting means the cloud will not also get it. In
+         * "flash" mode this does NOT run: the backlog waits for the broker. */
+        else if (!s_connected && config_get_store_forward() == SF_APP &&
+                 s_ble_live && s_app_present && s_app_present() &&
+                 sf_count() > 0) {
+            int len = 0;
+            if (sf_oldest(sfbuf, sizeof(sfbuf), &len, sfpath, sizeof(sfpath))) {
+                s_ble_live(sfbuf, len);
+                sf_delete(sfpath);
+                ESP_LOGI(TAG, "Flushed %s to the app over BLE (buffered left=%lu)",
+                         sfpath, (unsigned long)sf_count());
             }
         }
     }
@@ -567,6 +564,13 @@ void mqtt_svc_publish_data(const char *json, int len)
     }
     msg.len = n;
 
+    /* MQTT-format BLE: forward the SAME merged reading live to the app, so BLE
+     * and the cloud are byte-identical. In raw format the app already got the raw
+     * messages from main.c. main.c's callback gates this on ble_data_mode. */
+    if (config_get_ble_format() == BLE_FMT_MQTT && s_ble_live) {
+        s_ble_live(msg.data, n);
+    }
+
     if (xQueueSend(s_out_queue, &msg, 0) != pdTRUE) {
         s_dropped++;          /* queue full -> drop (never block the caller) */
         ESP_LOGW(TAG, "Queue full, dropped reading (total dropped=%lu)",
@@ -608,5 +612,7 @@ void mqtt_svc_get_stats(mqtt_svc_stats_t *out)
 void mqtt_svc_publish_data(const char *json, int len) { (void)json; (void)len; }
 void mqtt_svc_publish_resp(const char *json, int len) { (void)json; (void)len; }
 void mqtt_svc_set_cmd_callback(mqtt_cmd_cb_t cb) { (void)cb; }
+void mqtt_svc_set_ble_live_fn(void (*fn)(const char *json, int len)) { (void)fn; }
+void mqtt_svc_set_app_present_fn(bool (*fn)(void)) { (void)fn; }
 
 #endif /* CONFIG_NCLE_MQTT_ENABLE */

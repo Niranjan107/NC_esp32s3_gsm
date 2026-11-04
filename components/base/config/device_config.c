@@ -50,6 +50,8 @@ static const char *KEY_DEVICE_NAME = "dev_name";
 static const char *KEY_BLE_DATA_MODE = "ble_data";
 static const char *KEY_STORE_FORWARD = "sf_on";
 static const char *KEY_LINK_MODE     = "link_mode";
+static const char *KEY_BLE_FORMAT    = "ble_fmt";
+static const char *KEY_MODE_PROFILE  = "mode_prof";
 
 /**
  * Global device configuration structure
@@ -114,6 +116,10 @@ void config_load_defaults(device_config_t *config)
     config->store_forward = DEFAULT_STORE_FORWARD;
     config->link_mode = DEFAULT_LINK_MODE;
 
+    // BLE format and profile: an unconfigured device is in GSM mode
+    config->ble_data_format = DEFAULT_BLE_DATA_FORMAT;
+    config->mode_profile = DEFAULT_MODE_PROFILE;
+
     ESP_LOGI(TAG, "Default configuration loaded");
 }
 
@@ -172,11 +178,33 @@ esp_err_t config_load_from_nvs(device_config_t *config)
         config->ble_data_mode = DEFAULT_BLE_DATA_MODE;
     }
 
-    // Store-and-forward. Absent on a device flashed before 2.0.0.1005 -> ON,
-    // so an upgrade never silently drops the reliability guarantee.
-    uint8_t sf_on;
-    err = nvs_get_u8(handle, KEY_STORE_FORWARD, &sf_on);
-    config->store_forward = (err == ESP_OK) ? (sf_on != 0) : DEFAULT_STORE_FORWARD;
+    // Store-and-forward mode. Older firmware stored a bool under the same key,
+    // which maps onto the enum: 0 -> SF_OFF, 1 -> SF_FLASH.
+    uint8_t sf_mode;
+    err = nvs_get_u8(handle, KEY_STORE_FORWARD, &sf_mode);
+    config->store_forward = (err == ESP_OK && sf_mode <= SF_APP)
+                                ? sf_mode : DEFAULT_STORE_FORWARD;
+
+    // BLE data format. Absent on a device flashed before this setting -> default.
+    uint8_t ble_fmt;
+    err = nvs_get_u8(handle, KEY_BLE_FORMAT, &ble_fmt);
+    config->ble_data_format = (err == ESP_OK && ble_fmt <= BLE_FMT_MQTT)
+                                  ? ble_fmt : DEFAULT_BLE_DATA_FORMAT;
+
+    // Profile. Absent means firmware from before set_mode, whose "buffer on"
+    // was simply the default rather than a choice anyone made: move it to the
+    // default too, so an upgraded device lands in GSM mode. A deliberate "off"
+    // (an app-only site) is kept.
+    uint8_t profile;
+    err = nvs_get_u8(handle, KEY_MODE_PROFILE, &profile);
+    if (err == ESP_OK && profile <= MODE_PROFILE_GSM) {
+        config->mode_profile = profile;
+    } else {
+        config->mode_profile = DEFAULT_MODE_PROFILE;
+        if (config->store_forward == SF_FLASH) {
+            config->store_forward = DEFAULT_STORE_FORWARD;
+        }
+    }
 
     // Which connectivity stack to bring up. Absent on any device flashed
     // before this setting existed -> GSM, so an upgrade keeps behaving as it
@@ -241,10 +269,20 @@ esp_err_t config_save_to_nvs(const device_config_t *config)
     }
 
     // Save store-and-forward flag
-    err = nvs_set_u8(handle, KEY_STORE_FORWARD, config->store_forward ? 1 : 0);
+    err = nvs_set_u8(handle, KEY_STORE_FORWARD, config->store_forward);
     err = nvs_set_u8(handle, KEY_LINK_MODE, config->link_mode);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to save store-forward flag");
+    }
+
+    // Save BLE data format and profile
+    err = nvs_set_u8(handle, KEY_BLE_FORMAT, config->ble_data_format);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to save BLE data format");
+    }
+    err = nvs_set_u8(handle, KEY_MODE_PROFILE, config->mode_profile);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to save mode profile");
     }
 
     err = nvs_commit(handle);
@@ -299,15 +337,75 @@ uint8_t config_get_ble_data_mode(void)
  * delivery path. Everywhere else this must stay ON - it is what makes a
  * reading survive an outage.
  */
-esp_err_t config_set_store_forward(bool enable)
+esp_err_t config_set_store_forward(uint8_t mode)
 {
-    g_device_config.store_forward = enable;
+    if (mode > SF_APP) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    g_device_config.store_forward = mode;
     return config_save_to_nvs(&g_device_config);
 }
 
-bool config_get_store_forward(void)
+uint8_t config_get_store_forward(void)
 {
     return g_device_config.store_forward;
+}
+
+const char *config_store_forward_name(uint8_t mode)
+{
+    switch (mode) {
+        case SF_OFF:   return "off";
+        case SF_FLASH: return "flash";
+        case SF_APP:   return "app";
+        default:       return "unknown";
+    }
+}
+
+esp_err_t config_set_ble_format(uint8_t format)
+{
+    if (format > BLE_FMT_MQTT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    g_device_config.ble_data_format = format;
+    return config_save_to_nvs(&g_device_config);
+}
+
+uint8_t config_get_ble_format(void)
+{
+    return g_device_config.ble_data_format;
+}
+
+const char *config_ble_format_name(uint8_t format)
+{
+    switch (format) {
+        case BLE_FMT_RAW:  return "raw";
+        case BLE_FMT_MQTT: return "mqtt";
+        default:           return "unknown";
+    }
+}
+
+esp_err_t config_set_mode_profile(uint8_t profile)
+{
+    if (profile > MODE_PROFILE_GSM) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    g_device_config.mode_profile = profile;
+    return config_save_to_nvs(&g_device_config);
+}
+
+uint8_t config_get_mode_profile(void)
+{
+    return g_device_config.mode_profile;
+}
+
+const char *config_mode_profile_name(uint8_t profile)
+{
+    switch (profile) {
+        case MODE_PROFILE_CLV4: return "clv4";
+        case MODE_PROFILE_WIFI: return "wifi";
+        case MODE_PROFILE_GSM:  return "gsm";
+        default:                return "unknown";
+    }
 }
 
 const char *config_ble_data_mode_name(uint8_t mode)

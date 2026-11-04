@@ -353,22 +353,45 @@ GSM_TASK: ... sim=absent ... FAULT=sim_absent (Insert a SIM card into the holder
 
 ### 3.2 Take readings with no network
 
-Take **three milk analyser readings** while the SIM is out.
+**Disconnect any phone first.** Take **three milk analyser readings** while the
+SIM is out.
 
 You should see, for each one:
 
 ```
-Link down - reading handed to the app over BLE (app=1)
+SF: Buffered reading -> /sf/0000000001.json (buffered=1)
 ```
 
-**You should NOT see** `Buffered reading`. That is correct — with the network
-down the reading goes to the phone app, which is responsible for it from
-there.
+With no phone connected the device keeps the reading itself and sends it once
+the network is back. **`{"command":"get_storage_info"}#` should show
+`"records":3`.**
 
 | | |
 |---|---|
-| ✅ Pass | Each reading says "handed to the app" |
-| ❌ Fail | Readings are silently dropped with no message |
+| ✅ Pass | Each reading is buffered, and `records` is 3 |
+| ❌ Fail | `Broker offline, dropped reading` — the reading is lost, **report this** |
+
+**Then with a phone.** Connect the phone with the SIM still out, and wait a few
+seconds. The three stored readings should arrive on the phone, oldest first:
+
+```
+MQTT_SVC: Flushed /sf/0000000001.json to the app over BLE (buffered left=2)
+```
+
+Now take one more reading. It goes straight to the phone and is not stored:
+
+```
+MQTT_SVC: Broker down - reading delivered to the app over BLE (app=1)
+```
+
+| | |
+|---|---|
+| ✅ Pass | All three arrive on the phone in order, `records` drops to 0, and the new reading arrives too |
+| ❌ Fail | A reading is missing, or arrives twice |
+
+To test step 3.3's delivery to the server instead, disconnect the phone and take
+another reading before putting the SIM back. It should appear on the server after
+reconnecting.
 
 ### 3.3 Put the SIM back
 
@@ -643,7 +666,7 @@ During the update in Section 5, watch the LED.
 
 ## Section 8 — Every command (45 minutes)
 
-This section tries **all 32 commands** the device accepts, one by one. Send
+This section tries **all 36 commands** the device accepts, one by one. Send
 each command exactly as written (copy and paste it), compare the reply with
 the "You should see" column, and tick the box.
 
@@ -720,20 +743,48 @@ they still work.
 
 ### 8.5 Where readings go
 
+Start from the default. If you have changed any setting, send
+`{"command":"set_mode","mode":"gsm"}#` first.
+
+**Mode:**
+
 | ✓ | Send | You should see |
 |---|---|---|
-| ☐ | `{"command":"get_ble_data"}#` | `"data":{"mode":"auto","store_forward":true}` — the defaults |
+| ☐ | `{"command":"get_mode"}#` | `"data":{"mode":"gsm","format":"mqtt","ble_data":"auto","store_forward":"app"}` — the defaults |
+| ☐ | `{"command":"set_mode","mode":"wifi"}#` | `set_mode_success`, `"mode":"wifi"`, the same three settings, `"cleared":0`. **The radio does not change** |
+| ☐ | `{"command":"get_mode"}#` | `"mode":"wifi"` |
+| ☐ | `{"command":"set_mode","mode":"clv4"}#` | `"mode":"clv4","format":"raw","ble_data":"always","store_forward":"off"`. **This deletes stored readings**; `cleared` says how many |
+| ☐ | `{"command":"get_mode"}#` | `"mode":"clv4"` |
+| ☐ | `{"command":"set_mode","mode":"gsm"}#` | `"mode":"gsm","format":"mqtt","ble_data":"auto","store_forward":"app"` — **back to the default** |
+| ☐ | `{"command":"set_mode","mode":"xyz"}#` | `"status_code":-1,"data":"invalid mode"` |
+| ☐ | Restart the board, then `{"command":"get_mode"}#` | Still `"mode":"gsm"` — the choice survives a restart |
+
+**Individual settings:**
+
+| ✓ | Send | You should see |
+|---|---|---|
+| ☐ | `{"command":"get_ble_format"}#` | `"data":{"format":"mqtt"}` |
+| ☐ | `{"command":"set_ble_format","format":"raw"}#` | `set_ble_format_success`. `get_mode` now shows `"mode":"custom"` |
+| ☐ | `{"command":"set_ble_format","format":"mqtt"}#` | `set_ble_format_success` — **put it back**. `get_mode` shows `"mode":"gsm"` again |
+| ☐ | `{"command":"get_ble_data"}#` | `"data":{"mode":"auto","store_forward":"app"}` |
+| ☐ | `{"command":"set_ble_data","mode":"always"}#` | `"data":{"mode":"always"}`. Take an MA reading — it now **also** appears on the phone even though the server is connected |
+| ☐ | `{"command":"set_ble_data","mode":"off"}#` | `"data":{"mode":"off"}`. Take an MA reading — it does **not** appear on the phone |
+| ☐ | `{"command":"set_ble_data","mode":"auto"}#` | `"data":{"mode":"auto"}` — **put it back to `auto`** |
+| ☐ | `{"command":"set_ble_data","mode":"app"}#` | `"data":"invalid mode"` — this old value is gone |
+| ☐ | `{"command":"set_store_forward","mode":"flash"}#` | `"data":{"store_forward":"flash","cleared":0}` |
+| ☐ | `{"command":"set_store_forward","mode":"app"}#` | `"data":{"store_forward":"app","cleared":0}` — **put it back to `app`** |
+| ☐ | `{"command":"set_store_forward","mode":"xyz"}#` | `"status_code":-1,"data":"missing/invalid mode"` |
+
+**Stored readings:**
+
+| ✓ | Send | You should see |
+|---|---|---|
 | ☐ | `{"command":"get_storage_info"}#` | `"data":{"total_bytes":...,"used_pct":0,"records":0,"capacity_left":...,"evicted":0}` — `records` is how many readings are stored; normally `0` while connected |
-| ☐ | `{"command":"set_ble_data","mode":"always"}#` | Success. Take an MA reading — it now **also** appears on the phone even though the server is connected |
-| ☐ | `{"command":"set_ble_data","mode":"off"}#` | Success. Take an MA reading — it does **not** appear on the phone |
-| ☐ | `{"command":"set_ble_data","mode":"auto"}#` | Success — **put it back to `auto`** |
-| ☐ | `{"command":"set_store_forward","enable":false}#` | Success |
-| ☐ | `{"command":"set_store_forward","enable":true}#` | Success — **put it back to `true`** |
 | ☐ | `{"command":"clear_buffer","confirm":1}#` | `"status_code":-1,"data":"confirm_required"` — `confirm` must be the word `true`, not `1` |
 | ☐ | `{"command":"clear_buffer","confirm":true}#` | `"data":{"deleted":N}` — how many were removed. `get_storage_info` now shows `"records":0` |
 
-**Do not send `"mode":"app"`** during this test: it turns storage off and
-**deletes every stored reading**. It is only for sites with no SIM and no WiFi.
+**Do not send `set_mode` `clv4` or `set_store_forward` `off` on a board holding
+readings you need.** Both delete every stored reading.
 
 ### 8.6 Development commands
 
@@ -770,7 +821,7 @@ Nitara app's BLE update feature, if the app has it. Otherwise mark N/A.
 
 ### 8.9 Commands from the server (MQTT)
 
-Six commands are **refused when they come from the server**, because each one
+Seven commands are **refused when they come from the server**, because each one
 could cut the device off from the cloud. If you can send commands from the
 server side, send this one on `clv4/<device-id>/cmd`:
 
@@ -782,8 +833,8 @@ server side, send this one on `clv4/<device-id>/cmd`:
 |---|---|
 | ☐ | `command_not_allowed_remotely` — and the device **stays** in GSM mode |
 
-The six are: `wifi_config`, `wifi_erase`, `reset_config`, `set_ble_data`,
-`set_store_forward`, `set_link_mode`. Everything else works from the server.
+The seven are: `wifi_config`, `wifi_erase`, `reset_config`, `set_ble_data`,
+`set_store_forward`, `set_link_mode`, `set_mode`. Everything else works from the server.
 
 ### 8.10 Mistakes
 
@@ -803,7 +854,7 @@ Before the board leaves the bench, confirm:
 | ✓ | Send | Must show |
 |---|---|---|
 | ☐ | `{"command":"get_link_mode"}#` | `gsm` |
-| ☐ | `{"command":"get_ble_data"}#` | `auto` |
+| ☐ | `{"command":"get_mode"}#` | `"mode":"gsm"` |
 | ☐ | `{"command":"get_current_config"}#` | the port settings the site needs |
 | ☐ | `{"command":"get_storage_info"}#` | `0` stored |
 
@@ -828,7 +879,7 @@ Tester: ______________
 | 2.3 Printer | ☐ Pass ☐ Fail | |
 | 2.4 Battery | ☐ Pass ☐ Fail | |
 | 3.1 Notices SIM removed | ☐ Pass ☐ Fail | |
-| 3.2 Readings to app | ☐ Pass ☐ Fail | |
+| 3.2 Readings stored, none lost | ☐ Pass ☐ Fail | |
 | 3.3 Recovers on SIM back | ☐ Pass ☐ Fail | Took: ______ sec |
 | 4.2 Switches to WiFi | ☐ Pass ☐ Fail ☐ N/A | |
 | 4.5 Remembers after reboot | ☐ Pass ☐ Fail ☐ N/A | |

@@ -61,13 +61,24 @@ extern "C" {
 #define CMD_GET_CYCLE_TIMING    "get_cycle_timing"
 #define CMD_SET_TIMING_DEBUG    "set_timing_debug"
 
-// BLE reading delivery (auto / always / app / off) - see device_config.h
-// "app" also turns the flash buffer off and clears it.
+// BLE reading delivery MODE (auto / always / off) - WHEN the app receives
 #define CMD_SET_BLE_DATA        "set_ble_data"
 #define CMD_GET_BLE_DATA        "get_ble_data"
 
-// Store-and-forward on/off (off only for permanently app-only sites)
+// BLE data FORMAT: "raw" (separate ma/wm) or "mqtt" (merged, like the cloud)
+#define CMD_SET_BLE_FORMAT      "set_ble_format"
+#define CMD_GET_BLE_FORMAT      "get_ble_format"
+
+// Store-and-forward mode: "off" / "flash" / "app" (legacy enable 1/0 also ok)
 #define CMD_SET_STORE_FORWARD   "set_store_forward"
+
+// Product-mode profile shortcut: "clv4", "wifi" or "gsm" - sets format + ble_data
+// + store_forward to a known combo in one command (and reports what it set). It
+// does not switch the radio: that is set_link_mode.
+#define CMD_SET_MODE            "set_mode"
+// Read all three delivery settings in one line, plus the profile name
+// ("clv4" / "wifi" / "gsm" / "custom").
+#define CMD_GET_MODE            "get_mode"
 
 // Offline buffer (store-and-forward) storage
 #define CMD_GET_STORAGE_INFO    "get_storage_info"

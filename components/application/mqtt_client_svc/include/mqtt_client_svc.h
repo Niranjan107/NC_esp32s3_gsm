@@ -89,6 +89,25 @@ void mqtt_svc_publish_resp(const char *json, int len);
 /** Register the callback that receives incoming commands from clv4/<id>/cmd. */
 void mqtt_svc_set_cmd_callback(mqtt_cmd_cb_t cb);
 
+/**
+ * @brief Register the BLE feed for merged readings.
+ *
+ * When the BLE data format is `mqtt`, each MERGED reading (identical to the
+ * cloud payload) is forwarded here so the app and server see the same bytes.
+ * Also carries the flash backlog to the app in store_forward "app" mode.
+ * No-op in a non-MQTT build.
+ */
+void mqtt_svc_set_ble_live_fn(void (*fn)(const char *json, int len));
+
+/**
+ * @brief Register "is a BLE app connected and receiving readings now?".
+ *
+ * Decides whether a reading taken with the broker down needs storing: in
+ * store_forward "app" mode the app delivers it, and with no app it is stored
+ * rather than lost. No-op in a non-MQTT build.
+ */
+void mqtt_svc_set_app_present_fn(bool (*fn)(void));
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,6 +1,6 @@
 # NCLite ESP32-S3 Connector - API Reference
 
-> **OUT OF DATE.** This file documents 8 of the 32 commands the firmware
+> **OUT OF DATE.** This file documents 8 of the 36 commands the firmware
 > accepts, and predates GSM, MQTT, FOTA, the reading buffer and link modes -
 > it still describes MA, the printer and BLE as "planned". For the current
 > command set see **[commands.md](commands.md)**, and for connectivity see

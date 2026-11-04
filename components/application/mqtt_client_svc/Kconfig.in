@@ -56,4 +56,17 @@ menu "MQTT"
             after the broker ACKs). Survives power-off. When disabled, offline
             readings are dropped (BLE/console still deliver them).
 
+    config NCLE_BLE_DATA_FORMAT_MQTT
+        bool "Default BLE data format = MQTT (merged), not raw"
+        depends on NCLE_MQTT_ENABLE
+        default y
+        help
+            Sets the DEFAULT shape of readings sent over BLE (changeable at
+            runtime with set_ble_format, persisted in NVS):
+              y - MQTT: the same merged shape the cloud gets - the settled WM
+                  weight folded into the MA message as "wm", and NO separate WM
+                  stream. Part of the default "gsm" profile.
+              n - RAW: separate {"device":"ma"...} and continuous
+                  {"device":"wm"...} messages, as they come off the UARTs.
+
 endmenu
