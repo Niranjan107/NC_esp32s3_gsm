@@ -19,3 +19,10 @@ sdkconfig.old
 # OS / editor cruft
 .DS_Store
 Thumbs.db
+
+# Generated demo video - regenerable from tools/make_demo_video.py, never commit (large binary)
+demo_NCLite.mp4
+*.mp4
+
+# Python bytecode
+__pycache__/

@@ -6,6 +6,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"        /* monotonic clock for weight freshness (no RTC) */
+#include "esp_log.h"
+
+static const char *TAG = "wm_capture";
 
 /* App-team-aligned weight capture (mirrors the mobile app's BLE flow exactly):
  *  - every VALID (non-zero) WM value during the window is stored in a small
@@ -30,7 +33,7 @@
 #define CONFIG_NCLE_WM_GRACE_CONTINUOUS_MS 2000
 #endif
 #ifndef CONFIG_NCLE_WM_STALE_MS
-#define CONFIG_NCLE_WM_STALE_MS   5000
+#define CONFIG_NCLE_WM_STALE_MS   3000
 #endif
 #ifndef CONFIG_NCLE_WM_REPEAT_MIN
 #define CONFIG_NCLE_WM_REPEAT_MIN 4
@@ -69,6 +72,11 @@ static int   s_count = 0;                      /* total fed (ring may wrap) */
 static char    s_last_weight[WM_VAL_MAX] = {0};
 static int64_t s_last_weight_us = 0;
 
+/* Last negative reading we warned about, so a continuous stream of the same
+ * below-zero value logs ONCE, not every frame. Cleared when a valid positive
+ * weight arrives, so a fresh negative (scale knocked off zero again) re-warns. */
+static char    s_last_neg_warned[WM_VAL_MAX] = {0};
+
 /* Parse the numeric value out of a WM string, honouring the decimal point:
  * "+0008.50Kg" -> 8.50, "N0001.25=lt" -> 1.25, "L01234" -> 1234, "00012" -> 12.
  * Returns 0 for all-zero / no-digit strings. */
@@ -102,10 +110,22 @@ void wm_capture_feed(const char *wm_clean)
     }
     float v = wm_to_val(wm_clean);
     if (v <= 0.0f) {
+        /* A NEGATIVE value means the scale reads below zero - it is NOT tared.
+         * Downstream this silently becomes qty=0 and a 0-amount price, which
+         * looks like a firmware bug in the field. Warn plainly (once per
+         * distinct value) so the operator knows to zero the scale. v==0 is a
+         * normal empty scale - stays silent. */
+        if (v < 0.0f && strncmp(s_last_neg_warned, wm_clean, WM_VAL_MAX) != 0) {
+            strncpy(s_last_neg_warned, wm_clean, WM_VAL_MAX - 1);
+            s_last_neg_warned[WM_VAL_MAX - 1] = '\0';
+            ESP_LOGW(TAG, "WM weight negative (%s) - scale not tared; "
+                          "quantity stays 0 until it is zeroed", wm_clean);
+        }
         return;   /* zero/empty scale or invalid - never stored (app rule) */
     }
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_mux);
+    s_last_neg_warned[0] = '\0';   /* valid weight -> re-arm the negative warning */
     /* Remember the latest non-zero weight regardless of whether a capture
      * window is open, so it is ready as the fallback for the next MA reading. */
     strncpy(s_last_weight, wm_clean, WM_VAL_MAX - 1);

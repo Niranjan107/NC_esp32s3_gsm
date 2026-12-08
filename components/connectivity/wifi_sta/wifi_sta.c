@@ -22,6 +22,7 @@
 #include "esp_coexist.h"
 #include <stdio.h>              /* snprintf in the wifi_status handler */
 #include "net_link.h"           /* announce this component as a network link */
+#include "ncle_time.h"          /* start the SNTP clock once we have an IP */
 #include "cmd_parser.h"         /* register our own commands + send_response */
 #include "wifi_sta_config.h"    /* ncle_wifi_sta_config_erase */
 #include "wifi_sta_task.h"      /* ncle_wifi_sta_provision (test-before-save) */
@@ -128,6 +129,32 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         if (s_status_mutex) xSemaphoreGive(s_status_mutex);
 
         ESP_LOGI(TAG, "Got IP: %s", s_status.ip);
+
+        /* We now have a route to the internet - start the SNTP clock sync so
+         * readings can be stamped with a real date/time (the board has no RTC).
+         * Safe to call on every reconnect; it only inits SNTP once. */
+        ncle_time_sync_start();
+
+        /* Fallback DNS. Some networks - phone hotspots especially, and even a
+         * few office routers - hand out an IP but a DNS server that does not
+         * actually resolve. The board then looks "online" (has IP, strong RSSI)
+         * yet can never reach the broker: every connect fails with
+         *   esp-tls: couldn't get hostname ... getaddrinfo() returns 202
+         * which is a DNS failure, not an MQTT failure. (HW-seen 2026-11 on a
+         * realme hotspot whose DNS returned nothing, while 8.8.8.8 resolved the
+         * broker instantly.) DHCP fills the MAIN slot (index 0) from the lease;
+         * we add public resolvers in the BACKUP (1) and FALLBACK (2) slots, so
+         * lwIP falls through to them when the network's own DNS does not answer.
+         * Re-applied on every GOT_IP so a lease renewal cannot drop them. The
+         * device only ever resolves public names (broker, FOTA), so this never
+         * conflicts with a LAN-only hostname. */
+        esp_netif_dns_info_t d = { 0 };
+        d.ip.type = ESP_IPADDR_TYPE_V4;
+        d.ip.u_addr.ip4.addr = esp_ip4addr_aton("8.8.8.8");   /* Google */
+        esp_netif_set_dns_info(s_netif, ESP_NETIF_DNS_BACKUP, &d);
+        d.ip.u_addr.ip4.addr = esp_ip4addr_aton("1.1.1.1");   /* Cloudflare */
+        esp_netif_set_dns_info(s_netif, ESP_NETIF_DNS_FALLBACK, &d);
+        ESP_LOGI(TAG, "Fallback DNS set (8.8.8.8 / 1.1.1.1) - used only if the network's own DNS fails");
 
         if (s_wifi_event_group) {
             xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);

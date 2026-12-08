@@ -23,6 +23,8 @@ typedef enum {
 /* ===== Lifecycle ===== */
 esp_err_t gsm_init(void);
 esp_err_t gsm_deinit(void);
+/* Switch the modem off if it is on - never switches it on (clv4 at boot). */
+esp_err_t gsm_ensure_off(void);
 
 /* ===== Power control ===== */
 esp_err_t gsm_power_on(void);

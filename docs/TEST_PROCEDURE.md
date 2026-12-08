@@ -31,7 +31,20 @@ same way.
 press Enter.
 
 **Over BLE:** connect to the device named **NitaraCLE5G** and send the command
-as text.
+as text. Wait until the phone shows
+`{"response_message":"nclite_connected","status_code":0}` — only then is the
+device ready for commands.
+
+**BLE connect check (do this once):** connect and disconnect from the phone
+**5 times**.
+
+| Result | What it means |
+|---|---|
+| ✅ Pass | Connects every time; each time the log shows `Notifications enabled` and the phone gets `nclite_connected` |
+| ❌ Fail | The phone shows **GATT 133** / "failed to connect", or the log shows `l2cble_start_conn_update ... pending` — **report it with the log** |
+
+If the scanner shows **N/A** instead of a signal value (dBm), another phone or
+app is still connected — close it first. Only one phone can connect at a time.
 
 Every command looks like this and **must end with `#`**:
 
@@ -284,7 +297,17 @@ Take a reading, or run the simulator. You should see a block of text:
 
 ```
 {"device":"ma","data":"Provisional Acknowldgement Slip ... FAT: 4.10% SNF: 8.7% ...","model":1002}
+MQTT_SVC: MA stamp: stored=false NTP_DT="07/12/26 16:38"
 ```
+
+`NTP_DT` is the board's time. It is empty (`""`) for the first ~minute after
+power-on, until the internet time arrives (log: `ncle_time: SNTP synced: ...`).
+It comes over the SIM in `gsm` mode and over WiFi in `wifi` mode; in `clv4`
+only the app can set it (`set_rtc`, section 8.1).
+
+**Weight does not carry over:** put a weight on the scale, take a reading, then
+**remove the weight**, wait 5 s and take another reading. In MQTTX the first
+has `"wm":"<weight>"`, the second `"wm":""`.
 
 Then immediately after:
 
@@ -351,6 +374,18 @@ GSM_TASK: ... sim=absent ... FAULT=sim_absent (Insert a SIM card into the holder
 | ✅ Pass | The device notices within 60 seconds and says the SIM is absent |
 | ❌ Fail | It keeps claiming to be connected — **report this** |
 
+**Leave it without a SIM for 5 minutes.** The device switches the GSM modem off
+and on about once a minute to look for the SIM again (`power-cycling modem
+(attempt 1..4)`), then every ~5 minutes (`retrying every ~5 min (device keeps
+running offline)`). **The board itself must not restart** — the log keeps
+counting up and never shows `NCLite ESP32-S3 Starting...` again. The phone stays
+connected and the clock is kept.
+
+| | |
+|---|---|
+| ✅ Pass | No restart in 5 minutes; putting the SIM back still connects |
+| ❌ Fail | `Starting...` appears again — **report this** |
+
 ### 3.2 Take readings with no network
 
 **Disconnect any phone first.** Take **three milk analyser readings** while the
@@ -378,20 +413,40 @@ seconds. The three stored readings should arrive on the phone, oldest first:
 MQTT_SVC: Flushed /sf/0000000001.json to the app over BLE (buffered left=2)
 ```
 
-Now take one more reading. It goes straight to the phone and is not stored:
+Now take one more reading. It is saved first and sent straight after:
 
 ```
-MQTT_SVC: Broker down - reading delivered to the app over BLE (app=1)
+SF: Buffered reading -> /sf/0000000004.json (buffered=1)
+MQTT_SVC: Flushed /sf/0000000004.json to the app over BLE (buffered left=0)
 ```
 
 | | |
 |---|---|
-| ✅ Pass | All three arrive on the phone in order, `records` drops to 0, and the new reading arrives too |
+| ✅ Pass | All four arrive on the phone in order, and `records` is 0 |
 | ❌ Fail | A reading is missing, or arrives twice |
 
 To test step 3.3's delivery to the server instead, disconnect the phone and take
 another reading before putting the SIM back. It should appear on the server after
 reconnecting.
+
+**Then at the moment the link drops.** This is the hardest moment for the device:
+it does not yet know the SIM has gone. Put the SIM back and wait for the server
+connection, then connect the phone.
+
+1. Take a reading, and pull the SIM straight away.
+2. Take another reading within a few seconds.
+3. Keep the phone connected and wait for two minutes.
+
+Every reading must show `SF: Buffered reading`, and each must then end up on the
+server or on the phone:
+
+| | |
+|---|---|
+| ✅ Pass | Each reading is on the server or the phone. `Flush ACK timeout ... retry later` is normal here |
+| ❌ Fail | A reading has no `Buffered reading` line, or is in neither place — **report this** |
+
+A reading on both the server and the phone is possible here if an acknowledgement
+was lost. Note it on the result sheet: the server is expected to ignore repeats.
 
 ### 3.3 Put the SIM back
 
@@ -436,23 +491,54 @@ Expect `{"state":"saved"}`.
 **`saved` means stored but not tested.** A wrong password will not show up
 until the next step.
 
+#### Using a phone hotspot (the usual case in the field)
+
+Most sites have no router — the operator's phone hotspot is the WiFi. That works,
+with **one setting on the phone**:
+
+**The hotspot must be 2.4 GHz.** The device cannot see a 5 GHz network at all;
+it simply never connects.
+
+| Phone | Setting |
+|---|---|
+| **iPhone** | Settings → Personal Hotspot → turn **Maximize Compatibility** ON |
+| **Android** | Settings → Hotspot (or Mobile Hotspot & Tethering) → **AP band / Band** → **2.4 GHz** |
+
+Good to know:
+
+- **The phone's mobile data is used** to send readings — a reading is about 1 KB.
+- **Hotspot turned off, or the phone taken away:** readings are saved in the
+  device, which retries every 15 s. When the hotspot is back it reconnects by
+  itself and sends everything that was saved.
+- **New phone, or hotspot name / password changed:** send `wifi_config` again
+  with the new details.
+- **Hotspot "connected" but nothing reaches the server:** some phones give a
+  broken DNS. The device falls back to public DNS (8.8.8.8 / 1.1.1.1)
+  automatically — the log shows `Fallback DNS set`.
+
 ### 4.2 Switch to WiFi
 
 ```
-{"command":"set_link_mode","mode":"wifi"}#
+{"command":"set_mode","mode":"wifi"}#
 ```
 
-Expect `{"mode":"wifi","state":"switching"}` straight away, then over the
-next 30 seconds:
+Expect `set_mode_success` with `"mode":"wifi","cloud":"on","state":"switching"`
+straight away, then over the next 30 seconds:
 
 ```
 LINK_MODE: switching gsm -> wifi
 LINK_MODE: stopping GSM
-GSM: Power OFF complete
+GSM: Power OFF complete (modem stopped answering)
 WIFI_STA: Connected to AP: YOUR_NETWORK
 WIFI_STA: Got IP: 192.168.1.50
+MQTT_SVC: Network changed (gsm -> wifi) - restarting MQTT on the new link
 MQTT_SVC: Connected to broker
 ```
+
+The reply also says `"wifi":"saved"` (WiFi from 4.1 is stored). If no WiFi had
+been saved, it would say `"wifi":"not_saved"`: the device still switches to
+WiFi and waits for `wifi_config` — that is how the app's GSM/WiFi toggle works
+(tested in 8.5).
 
 | | |
 |---|---|
@@ -465,7 +551,8 @@ MQTT_SVC: Connected to broker
 {"command":"diag"}#
 ```
 
-Look for `"link":"wifi"` and `"connected":true`.
+Look for `"link":"wifi"` and `"connected":true`. `{"command":"get_mode"}#`
+shows `"mode":"wifi","radio":"wifi"`.
 
 ### 4.4 Take a reading over WiFi
 
@@ -490,10 +577,11 @@ LINK_MODE: mode: wifi
 ### 4.6 Switch back to GSM
 
 ```
-{"command":"set_link_mode","mode":"gsm"}#
+{"command":"set_mode","mode":"gsm"}#
 ```
 
-Should return to GSM within 60 seconds. **Leave the device on GSM** when you
+Should return to GSM within 60 seconds (`switching wifi -> gsm`, then
+`Connected to broker`). **Leave the device on GSM** when you
 finish — that is the normal setting for a site.
 
 ---
@@ -579,7 +667,7 @@ online. Check that it tells the truth in every mode.
 | **Solid ON** | Connected — GSM or WiFi up, and the server (MQTT) reachable |
 | **Double blink**, pause | Connecting |
 | **1–5 blinks**, long pause | Fault — count the blinks (tables below) |
-| **Heartbeat** (short flash every second) | BLE mode (`off`) — app only |
+| **Heartbeat** (short flash every second) | `clv4` mode — phone only, no radio |
 | **5 quick blinks** | A reading was received |
 | **Fast steady blink** | Firmware update — do not unplug |
 
@@ -644,15 +732,15 @@ Switch to WiFi mode (Section 4).
 | Switch the router off | 2 blinks after 40 s |
 | Router back on | Back to solid ON |
 
-### 7.5 BLE mode
+### 7.5 clv4 mode (phone only)
 
-Send `{"command":"set_link_mode","mode":"off"}#`.
+Send `{"command":"set_mode","mode":"clv4"}#`.
 
 | | |
 |---|---|
 | ✅ Pass | **Heartbeat** straight away (no fault code) |
 
-Switch back to GSM afterwards: `{"command":"set_link_mode","mode":"gsm"}#`.
+Switch back to GSM afterwards: `{"command":"set_mode","mode":"gsm"}#`.
 
 ### 7.6 Firmware update
 
@@ -666,7 +754,7 @@ During the update in Section 5, watch the LED.
 
 ## Section 8 — Every command (45 minutes)
 
-This section tries **all 36 commands** the device accepts, one by one. Send
+This section tries **all 35 core commands** (the 7 offline-pricing commands are tested in Section 9) the device accepts, one by one. Send
 each command exactly as written (copy and paste it), compare the reply with
 the "You should see" column, and tick the box.
 
@@ -688,22 +776,18 @@ The full technical detail for each command is in [commands.md](commands.md).
 | ☐ | `{"command":"ncle_get_unique_id"}#` | `"data":"AABBCCDDEEFF"` — 12 letters/numbers, different on every board. **Write it on the result sheet.** |
 | ☐ | `{"command":"get_battery_status"}#` | `{"response_message":"battery",...,"data":{"pct":85}}` — note the reply name is `battery`. `0` on USB power with no battery is normal |
 | ☐ | `{"command":"self_diagnosis"}#` | An acknowledgement, then one line with the firmware version, hardware ID, and the connected state of MA, WM, `Printer_status` and battery |
-| ☐ | `{"command":"diag"}#` | One long line with the active link (`gsm`), its SIM and signal, MQTT counters, buffer state, BLE mode and all port settings |
+| ☐ | `{"command":"set_rtc","datetime":"07/12/26 12:38"}#` (use today's date and time) | `"data":{"datetime":"07/12/26 12:38","source":"app"}`. Log: `Clock set from app`. The next reading has `NTP_DT` filled |
+| ☐ | `{"command":"set_rtc","datetime":"hello"}#` | `status_code -1`, `bad datetime, use DD/MM/YY HH:MM` |
+| ☐ | `{"command":"diag"}#` | One line with the active link (`gsm`), its SIM and signal, MQTT counters, buffer state, battery and delivery settings. Over BLE it must arrive **whole** (no `Message too long` in the log). Port settings are in `get_current_config` |
 
-### 8.2 Link mode and WiFi
+### 8.2 WiFi details
 
 | ✓ | Send | You should see |
 |---|---|---|
-| ☐ | `{"command":"get_link_mode"}#` | `"data":{"mode":"gsm","stored":"gsm"}` — `mode` is what runs now, `stored` what it starts in after a reboot |
 | ☐ | `{"command":"wifi_status"}#` | While in GSM mode: `"data":{"running":false,"provisioned":false,...}` (`true` and an `ssid` if WiFi was saved before) |
 | ☐ | `{"command":"wifi_config","ssid":"YourWiFi","password":"YourPassword"}#` — use your own network | `"data":{"state":"saved"}` (saved but not tested yet, because WiFi is not running) |
-| ☐ | `{"command":"set_link_mode","mode":"wifi"}#` | `"data":{"mode":"wifi","state":"switching"}` straight away. The switch takes up to 30 s |
-| ☐ | wait 30 s, then `{"command":"get_link_mode"}#` | `"data":{"mode":"wifi","stored":"wifi"}` |
-| ☐ | `{"command":"wifi_status"}#` | `"data":{"connected":true,"bars":4,"rssi":-48,"cloud":true}` — **`cloud":true` is the one that matters** |
-| ☐ | `{"command":"set_link_mode","mode":"wifi"}#` again | `"state":"unchanged"` — already in that mode |
-| ☐ | `{"command":"set_link_mode","mode":"off"}#` | `"state":"switching"`, then `get_link_mode` shows `"off"`. LED: heartbeat |
-| ☐ | `{"command":"set_link_mode","mode":"gsm"}#` | `"state":"switching"`, then `get_link_mode` shows `"gsm"`. LED: solid ON within ~1 min |
-| ☐ | `{"command":"set_link_mode","mode":"xyz"}#` | `set_link_mode_failed` with `{"reason":"unknown_mode"}` — a wrong value is refused |
+
+Switching to WiFi is done with `set_mode` and is tested in **8.5**.
 
 `wifi_erase` is tested in 8.7, because it removes the WiFi you just saved.
 
@@ -738,42 +822,64 @@ they still work.
 |---|---|---|
 | ☐ | `{"command":"check_printer_status"}#` | `"data":"ready"` (printer connected and on) or `"data":"not_ready"` |
 | ☐ | `{"command":"reprint_last_receipt"}#` **before** printing anything since power-on | `reprint_fail_no_receipt` — nothing to reprint yet |
-| ☐ | `{"command":"print_receipt","data":"TEST RECEIPT 123"}#` | The printer prints **TEST RECEIPT 123**; reply `print_receipt_success` |
+| ☐ | `{"command":"print_receipt","data":"TEST RECEIPT 123"}#` | The printer prints **TEST RECEIPT 123** in the **small font** (same size as the offline receipt); reply `print_receipt_success` |
 | ☐ | `{"command":"reprint_last_receipt"}#` | The printer prints **TEST RECEIPT 123** again; reply `reprint_success` |
 
-### 8.5 Where readings go
+### 8.5 Mode (`set_mode`) — where readings go and which radio runs
 
-Start from the default. If you have changed any setting, send
-`{"command":"set_mode","mode":"gsm"}#` first.
+`set_mode` is **the only delivery setting field staff use**. It has three values:
+
+| Mode | Radio | Server | Readings go to | Flash storage |
+|---|---|---|---|---|
+| `gsm` *(default)* | GSM on, WiFi off | On | Server; the phone only while the server is down | On — every reading is saved first |
+| `wifi` | WiFi on, GSM off | On | Server; the phone only while the server is down | On — every reading is saved first |
+| `clv4` | **GSM and WiFi both off** | Off | **Phone only**, raw format | Off — **stored readings are deleted** |
+
+The reply comes **first**; switching the radio then takes up to **30 s**
+(`"state":"switching"`). If the radio is already the right one the reply says
+`"state":"done"`. The mode is saved and survives a restart. MA, WM, printer and
+WiFi settings are **never** changed by `set_mode`.
+
+Start from the default. If you have changed the mode, send
+`{"command":"set_mode","mode":"gsm"}#` first and wait until the LED is solid ON.
 
 **Mode:**
 
 | ✓ | Send | You should see |
 |---|---|---|
-| ☐ | `{"command":"get_mode"}#` | `"data":{"mode":"gsm","format":"mqtt","ble_data":"auto","store_forward":"app"}` — the defaults |
-| ☐ | `{"command":"set_mode","mode":"wifi"}#` | `set_mode_success`, `"mode":"wifi"`, the same three settings, `"cleared":0`. **The radio does not change** |
-| ☐ | `{"command":"get_mode"}#` | `"mode":"wifi"` |
-| ☐ | `{"command":"set_mode","mode":"clv4"}#` | `"mode":"clv4","format":"raw","ble_data":"always","store_forward":"off"`. **This deletes stored readings**; `cleared` says how many |
-| ☐ | `{"command":"get_mode"}#` | `"mode":"clv4"` |
-| ☐ | `{"command":"set_mode","mode":"gsm"}#` | `"mode":"gsm","format":"mqtt","ble_data":"auto","store_forward":"app"` — **back to the default** |
+| ☐ | `{"command":"get_mode"}#` | `"data":{"mode":"gsm","format":"mqtt","ble_data":"auto","store_forward":"app","cloud":"on","radio":"gsm"}` — the defaults |
+| ☐ | `{"command":"set_mode","mode":"gsm"}#` again | `set_mode_success`, `"state":"done"` — already in that mode, nothing restarts |
+| ☐ | `{"command":"wifi_erase"}#`, then `{"command":"set_mode","mode":"wifi"}#` | `set_mode_success` with `"state":"switching","wifi":"not_saved"`. Log: `switching gsm -> wifi`, GSM powers off. After 40 s the LED shows **1 blink** (no WiFi saved) |
+| ☐ | `{"command":"wifi_config","ssid":"YourWiFi","password":"YourPassword"}#` | `"data":{"state":"connecting"}` — tested at once because WiFi is running. Then `wifi_connected` arrives, the log shows `Connected to broker`, LED solid ON |
+| ☐ | `{"command":"set_mode","mode":"gsm"}#`, wait for solid ON, then `{"command":"set_mode","mode":"wifi"}#` | `"state":"switching","wifi":"saved"`. Log: `switching gsm -> wifi`, `Connected to broker` within ~30 s with no `wifi_config` needed. LED: solid ON |
+| ☐ | wait 30 s, then `{"command":"get_mode"}#` | `"mode":"wifi","radio":"wifi"` |
+| ☐ | Take an MA reading | It reaches the **server** (MQTTX), not the phone |
+| ☐ | `{"command":"set_mode","mode":"clv4"}#` | `"mode":"clv4","format":"raw","ble_data":"always","store_forward":"off","cloud":"off","state":"switching"`. Log: `MQTT stopped - clv4`, `switching wifi -> off`. **This deletes stored readings**; `cleared` says how many |
+| ☐ | `{"command":"get_mode"}#` | `"mode":"clv4","cloud":"off","radio":"off"`. LED: heartbeat |
+| ☐ | Take an MA reading with the phone connected | The phone gets it in **raw** format (`{"device":"ma",...}`). Log: `reading delivered to the app over BLE`. **Nothing** reaches the server |
+| ☐ | **Restart the board** while in `clv4` | Comes back in `clv4` (`stored mode: off`), no GSM, no WiFi. Within ~15 s either `GSM modem is off (clv4)` or `GSM modem was on in clv4 - switching it off` followed by `Power OFF complete (modem stopped answering)` |
+| ☐ | `{"command":"set_mode","mode":"gsm"}#` | `"state":"switching"`. Log: `switching off -> gsm`, `Module not responding, trying power-on` (the modem really was off), then `Connected to broker`. LED: solid ON within ~1 min |
+| ☐ | Take an MA reading | It reaches the **server** again |
 | ☐ | `{"command":"set_mode","mode":"xyz"}#` | `"status_code":-1,"data":"invalid mode"` |
 | ☐ | Restart the board, then `{"command":"get_mode"}#` | Still `"mode":"gsm"` — the choice survives a restart |
 
-**Individual settings:**
+In the first ~15 s after a restart in `clv4`, a `set_mode` may reply
+`"busy - a mode switch is still running"` while the modem check runs. Send it
+again a few seconds later.
+
+**Individual settings are locked:**
+
+The three individual delivery settings are **switched off** in the normal
+firmware so field staff cannot misconfigure them. They can only be enabled by
+a developer in menuconfig (`Settings access → NCLE_ADVANCED_SETTINGS`).
 
 | ✓ | Send | You should see |
 |---|---|---|
-| ☐ | `{"command":"get_ble_format"}#` | `"data":{"format":"mqtt"}` |
-| ☐ | `{"command":"set_ble_format","format":"raw"}#` | `set_ble_format_success`. `get_mode` now shows `"mode":"custom"` |
-| ☐ | `{"command":"set_ble_format","format":"mqtt"}#` | `set_ble_format_success` — **put it back**. `get_mode` shows `"mode":"gsm"` again |
-| ☐ | `{"command":"get_ble_data"}#` | `"data":{"mode":"auto","store_forward":"app"}` |
-| ☐ | `{"command":"set_ble_data","mode":"always"}#` | `"data":{"mode":"always"}`. Take an MA reading — it now **also** appears on the phone even though the server is connected |
-| ☐ | `{"command":"set_ble_data","mode":"off"}#` | `"data":{"mode":"off"}`. Take an MA reading — it does **not** appear on the phone |
-| ☐ | `{"command":"set_ble_data","mode":"auto"}#` | `"data":{"mode":"auto"}` — **put it back to `auto`** |
-| ☐ | `{"command":"set_ble_data","mode":"app"}#` | `"data":"invalid mode"` — this old value is gone |
-| ☐ | `{"command":"set_store_forward","mode":"flash"}#` | `"data":{"store_forward":"flash","cleared":0}` |
-| ☐ | `{"command":"set_store_forward","mode":"app"}#` | `"data":{"store_forward":"app","cleared":0}` — **put it back to `app`** |
-| ☐ | `{"command":"set_store_forward","mode":"xyz"}#` | `"status_code":-1,"data":"missing/invalid mode"` |
+| ☐ | `{"command":"set_ble_data","mode":"always"}#` | `"response_message":"blocked","status_code":-1,"data":"individual settings disabled - use set_mode (clv4|wifi|gsm)"` |
+| ☐ | `{"command":"set_store_forward","mode":"off"}#` | The same `blocked` reply |
+| ☐ | In `gsm` mode: `{"command":"set_ble_format","format":"raw"}#` | `"blocked"`, `"data":"set_ble_format only available in clv4 mode"` |
+| ☐ | In `clv4` mode: `{"command":"set_ble_format","format":"mqtt"}#` | `set_ble_format_success` — the phone now gets the merged format. `get_mode` still shows `"mode":"clv4"`. Switching back to `gsm`/`wifi` sets it to `mqtt` again |
+| ☐ | `{"command":"get_ble_format"}#`, `{"command":"get_ble_data"}#` | Read commands always work: `"format":"mqtt"`, and `"mode":"auto","store_forward":"app"` in `gsm` |
 
 **Stored readings:**
 
@@ -799,7 +905,7 @@ readings you need.** Both delete every stored reading.
 | ✓ | Send | You should see |
 |---|---|---|
 | ☐ | `{"command":"wifi_erase"}#` | Success. `wifi_status` now shows `"provisioned":false` |
-| ☐ | `{"command":"reset_config"}#` | `reset_config_success`. `get_current_config` shows the factory port settings. **WiFi, link mode and BLE mode are not changed** |
+| ☐ | `{"command":"reset_config"}#` | `reset_config_success`. `get_current_config` shows the factory port settings. **WiFi and the mode (`set_mode`) are not changed** |
 
 After `reset_config`, **set the ports back** to the values you wrote down in
 8.3, and take one reading from each meter.
@@ -821,20 +927,21 @@ Nitara app's BLE update feature, if the app has it. Otherwise mark N/A.
 
 ### 8.9 Commands from the server (MQTT)
 
-Seven commands are **refused when they come from the server**, because each one
+Six commands are **refused when they come from the server**, because each one
 could cut the device off from the cloud. If you can send commands from the
 server side, send this one on `clv4/<device-id>/cmd`:
 
 ```
-{"command":"set_link_mode","mode":"off"}
+{"command":"set_mode","mode":"clv4"}
 ```
 
 | ✓ | Expect |
 |---|---|
 | ☐ | `command_not_allowed_remotely` — and the device **stays** in GSM mode |
 
-The seven are: `wifi_config`, `wifi_erase`, `reset_config`, `set_ble_data`,
-`set_store_forward`, `set_link_mode`, `set_mode`. Everything else works from the server.
+The six are: `wifi_config`, `wifi_erase`, `reset_config`, `set_ble_data`,
+`set_store_forward`, `set_mode`. Everything else, including `get_mode`, works
+from the server.
 
 ### 8.10 Mistakes
 
@@ -845,6 +952,7 @@ The device must answer mistakes clearly, not hang:
 | ☐ | `{"command":"hello"}#` | `undefined_command` |
 | ☐ | `{"cmd":"diag"}#` | `command_not_found` — the key must be `command` |
 | ☐ | `{"command":"diag"#` — missing `}` | `invalid_json_string` |
+| ☐ | `{"command":"set_link_mode","mode":"wifi"}#` | `undefined_command` — **removed**; use `set_mode` |
 | ☐ | `{"command":"apn_config","apn":"airtelgprs.com"}#` | `undefined_command` — **this command does not exist yet**, even though some GSM error messages mention it. The APN is found automatically |
 
 ### 8.11 Put everything back
@@ -853,10 +961,114 @@ Before the board leaves the bench, confirm:
 
 | ✓ | Send | Must show |
 |---|---|---|
-| ☐ | `{"command":"get_link_mode"}#` | `gsm` |
-| ☐ | `{"command":"get_mode"}#` | `"mode":"gsm"` |
+| ☐ | `{"command":"get_mode"}#` | `"mode":"gsm","cloud":"on","radio":"gsm"` |
 | ☐ | `{"command":"get_current_config"}#` | the port settings the site needs |
 | ☐ | `{"command":"get_storage_info"}#` | `0` stored |
+
+---
+
+## Section 9 — Offline pricing and printing (25 minutes)
+
+This is the **standalone** feature: when the board has **no server connection and no app**, it prices the milk and
+prints the receipt **by itself**. You do not need the server or the phone for this section — in fact
+you must be **offline**, because when the board is connected the reading goes to the server instead
+and nothing prints locally.
+
+**You need:** the analyser + weighing machine (or their simulators) and the thermal printer.
+
+### 9.1 Go offline
+
+Make the board lose the server, and make sure the phone app is **not** connected. The easiest way:
+
+- in `gsm` mode: **take the SIM out** (or unscrew the antenna), or
+- in `wifi` mode: turn the hotspot / router **off**, or
+- switch to `clv4` (`{"command":"set_mode","mode":"clv4"}#`) — no radio at all.
+
+Confirm:
+
+| ✓ | Send | You should see |
+|---|---|---|
+| ☐ | `{"command":"diag"}#` | `"mqtt":{"connected":false,...}` |
+
+If `"connected":true`, you are online — the reading goes to the server and nothing prints locally.
+
+### 9.2 Send the pricing setup (once)
+
+| ✓ | Send | You should see |
+|---|---|---|
+| ☐ | `{"command":"rate_chart_config","milkPriceId":123,"baseRate":40,"idealFat":4.0,"idealSNF":8.5,"fatExceedRate":0.30,"fatDecreaseRate":0.40,"snfExceedRate":0.20,"snfDecreaseRate":0.25,"fatConditionalRate":0.15,"snfConditionalRate":0.15}#` | `status_code:0` |
+| ☐ | `{"command":"set_wm_calibration","factor":1.0,"unit":"ltr","density":1.03}#` | `factor:1.000, unit:ltr, density:1.030` |
+| ☐ | `{"command":"set_local_config","dairy_name":"NITARA DEMO","center_name":"PEERNAGAR","role":"vlc"}#` | `role:vlc` |
+| ☐ | `{"command":"get_rate_config"}#` | the chart + `calibration`, `unit`, `density` |
+
+### 9.3 A normal reading prices and prints
+
+Weigh a positive weight **first**, then take a FAT+SNF reading (e.g. a 2001 or a labeled model).
+
+| ✓ | Expect in the log / on the slip |
+|---|---|
+| ☐ | log `LOCAL-PRICE model=.. src=chart RATE=.. AMOUNT=..` |
+| ☐ | a **full receipt** prints — no freeze, no restart |
+| ☐ | `Amount = Rate × Qty` |
+
+### 9.4 Quantity unit (kg ↔ litre)
+
+| ✓ | Send, then take a reading | You should see on the slip |
+|---|---|---|
+| ☐ | `{"command":"set_wm_calibration","unit":"kg"}#` | `Qty: X.XXKg` |
+| ☐ | `{"command":"set_wm_calibration","unit":"ltr"}#` | `Qty: X.XXL` |
+
+The number stays the same; only the label changes.
+
+### 9.5 Qty / Quantity by role
+
+| ✓ | Send, then take a reading | Slip label |
+|---|---|---|
+| ☐ | `{"command":"set_local_config","role":"vlc"}#` | `Qty:` |
+| ☐ | `{"command":"set_local_config","role":"mcc"}#` | `Quantity:` |
+
+### 9.6 No weight → still prints
+
+Take a reading with **no** weight on the scale.
+
+| ✓ | Expect |
+|---|---|
+| ☐ | slip prints with `Qty: 0.00` and `Amount: 0.00Rs` (proves the box is alive — a missing weight is not a dead box) |
+
+### 9.7 Negative weight warning
+
+Put a negative value on the scale (or simulate `-0005.25Kg`).
+
+| ✓ | Expect in the log |
+|---|---|
+| ☐ | `WM weight negative (...) - scale not tared` — **once**, not repeated. A positive weight after clears it. |
+
+### 9.8 Wrong model / corrupt data is dropped
+
+Set the wrong analyser model (or feed garbage), then take a reading.
+
+| ✓ | Expect in the log |
+|---|---|
+| ☐ | `UNPARSEABLE (no FAT ...)` and `not buffered` — garbage is not stored and not printed |
+
+### 9.9 Reject (bad milk)
+
+| ✓ | Send, then take a reading | Expect |
+|---|---|---|
+| ☐ | `{"command":"set_reject_threshold","fat":8.0,"snf":10.0}#` then a normal reading | slip shows `*** REJECTED ***` and `Amount: 0.00Rs` |
+| ☐ | `{"command":"set_reject_threshold","fat":3.0,"snf":6.0}#` | reset to normal |
+
+### 9.10 Rate source — chart / analyser / N/A
+
+| ✓ | Do | Expect |
+|---|---|---|
+| ☐ | chart set (9.2), take a reading | `src=chart`, calculated Rate/Amount |
+| ☐ | `{"command":"clear_rate_config"}#`, then a **labeled** reading (1001/5001 — has its own rate) | `src=analyser`, the analyser's rate × qty |
+| ☐ | chart still clear, take a **2001/3xxx** reading (no own rate) | `src=N/A`, slip shows `Rate: N/A  Amount: N/A` |
+| ☐ | re-send the rate chart (9.2) | back to `src=chart` |
+
+> No printer on the bench? The board also **dumps the receipt into the log** after every print:
+> look for `---- RECEIPT (what the printer prints) ----` — you can read the whole slip there.
 
 ---
 
@@ -878,6 +1090,9 @@ Tester: ______________
 | 2.2 Milk analyser | ☐ Pass ☐ Fail | |
 | 2.3 Printer | ☐ Pass ☐ Fail | |
 | 2.4 Battery | ☐ Pass ☐ Fail | |
+| BLE connects 5 times, no GATT 133 | ☐ Pass ☐ Fail | |
+| 2.2 Reading has `stored` + `NTP_DT`; weight does not carry over | ☐ Pass ☐ Fail | |
+| 8.1 `set_rtc` sets the time | ☐ Pass ☐ Fail | |
 | 3.1 Notices SIM removed | ☐ Pass ☐ Fail | |
 | 3.2 Readings stored, none lost | ☐ Pass ☐ Fail | |
 | 3.3 Recovers on SIM back | ☐ Pass ☐ Fail | Took: ______ sec |
@@ -889,8 +1104,11 @@ Tester: ______________
 | 7.2 LED fault codes (SIM / antenna / data) | ☐ Pass ☐ Fail | Wrong code: ______ |
 | 7.3 LED reading blink | ☐ Pass ☐ Fail | |
 | 7.4 LED in WiFi mode | ☐ Pass ☐ Fail ☐ N/A | |
-| 7.5 LED heartbeat in BLE mode | ☐ Pass ☐ Fail | |
+| 7.5 LED heartbeat in clv4 mode | ☐ Pass ☐ Fail | |
 | 7.6 LED during update | ☐ Pass ☐ Fail ☐ N/A | |
+| 8.5 set_mode gsm / wifi / clv4 switching | ☐ Pass ☐ Fail | |
+| 8.5 clv4 restart: modem stays off | ☐ Pass ☐ Fail | |
+| 8.5 Individual settings blocked | ☐ Pass ☐ Fail | |
 | 8 All commands (8.1–8.11) | ☐ Pass ☐ Fail | Failed commands: ______ |
 | Device ID (8.1) | | ______________ |
 
@@ -915,6 +1133,18 @@ check underneath. Try that first.
 **`GSM: Module not responding, trying power-on...`** at startup — normal. The
 modem is off when the board powers up, so the device turns it on. Takes about
 20 seconds.
+
+**`New firmware image ... Self-clean: cleared N stored reading(s)`** on the
+first start after a new firmware (USB flash or remote update) — normal. A new
+firmware **always** puts the mode back to `gsm` — even from `wifi` (log:
+`Self-clean: radio wifi -> gsm`) — and deletes stored readings. It does not
+happen on an ordinary restart: a restart keeps the mode. **Make sure stored
+readings have been sent (`get_storage_info` shows 0) before updating.**
+
+**`WM_UART: N junk bytes removed ... - check the WM baud rate`** — the
+weighing machine is sending at a different speed from the one set. Check the
+WM `baud_rate` in `wm_port_config`. A few junk bytes while the scale is
+switched on or the cable is plugged in are also normal.
 
 **`Certificate validated`** repeatedly during a firmware update — normal. Each
 piece of the download opens a fresh secure connection.

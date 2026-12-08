@@ -22,4 +22,6 @@ idf_component_register(
         mqtt_client_svc
         wm_capture
         fota
+        # standalone local pricing: offline extract/print + the local_test command
+        local_pricing
 )

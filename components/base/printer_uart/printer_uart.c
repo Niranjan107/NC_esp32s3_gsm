@@ -215,7 +215,9 @@ static bool send_bytes(const uint8_t *data, size_t len)
         return false;
     }
 
-    // Wait for TX to complete (ensures bytes are actually sent before returning)
+    // Data is queued in the TX ring buffer (sized to hold a whole receipt) and
+    // the UART ISR clocks it out in the background, so we DON'T block the caller
+    // waiting for the slow 1200-baud transfer to finish - a short settle only.
     uart_wait_tx_done(s_config.uart_num, pdMS_TO_TICKS(100));
     return true;
 }
@@ -1349,6 +1351,12 @@ bool printer_print_with_special_chars(const char *text)
         if (s_callback) s_callback(false);
         return false;
     }
+
+    // Default to Font B (small) so the ONLINE receipt prints the same size as
+    // the OFFLINE one (receipt.c also uses Font B). The reset above clears the
+    // font to the default (Font A, large); without this, app text that carries
+    // no |g code would print large. The app can still switch to Font A with |G.
+    printer_set_font_b();
 
     // T4 - printing starts. mark_once because the app sends one receipt as
     // several print_receipt commands and T4 must record the FIRST of them.

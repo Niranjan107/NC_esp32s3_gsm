@@ -37,6 +37,12 @@ CONFIG_BT_GATT_MAX_SR_ATTRIBUTES=500
 # BLE SPP Configuration
 CONFIG_BLE_SPP_ENABLED=y
 
+# BT host task stack: commands from the phone (set_mode etc.) run inline on the
+# Bluedroid BTC task, and set_mode does NVS writes + a LittleFS buffer clear.
+# The 3072 default overflows that stack and panics (found on the WiFi product);
+# 6144 gives real headroom.
+CONFIG_BT_BTC_TASK_STACK_SIZE=6144
+
 # UART Configuration
 # Disabled UART_ISR_IN_IRAM to fix uart_read_bytes crash in ESP-IDF v5.5
 CONFIG_UART_ISR_IN_IRAM=n
@@ -94,7 +100,7 @@ CONFIG_NCLE_MQTT_STORE_FORWARD=y
 # Weight-capture tuning (must stay in step with the WiFi product and the app)
 CONFIG_NCLE_WM_GRACE_MS=200
 CONFIG_NCLE_WM_GRACE_CONTINUOUS_MS=2000
-CONFIG_NCLE_WM_STALE_MS=5000
+CONFIG_NCLE_WM_STALE_MS=3000
 CONFIG_NCLE_WM_REPEAT_MIN=4
 # CONFIG_NCLE_MA_ADAPTIVE_TIMEOUT is not set
 
@@ -131,3 +137,7 @@ CONFIG_NCLE_OTA_ENABLE=y
 # Set to n for a GSM-only build: that restores the pre-WiFi firmware exactly -
 # ~1466 KB, ~124 KB free heap, no esp_wifi symbols linked.
 CONFIG_NCLE_WIFI_ENABLE=y
+
+# Printer TX buffer must exceed one full receipt (~450B) so the offline
+# receipt is not truncated at 1200 baud (store-and-print tail-drop fix).
+CONFIG_NCLE_PRINTER_UART_BUF_SIZE=512

@@ -68,3 +68,9 @@ esp_err_t link_mode_switch(uint8_t mode);
  * the old mode stored.
  */
 uint8_t link_mode_current(void);
+
+/**
+ * @brief Ask for a switch without blocking: it runs on its own task, after
+ * any switch or clv4 modem check already in progress.
+ */
+esp_err_t link_mode_request(uint8_t mode);

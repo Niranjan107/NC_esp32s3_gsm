@@ -237,30 +237,39 @@ static ble_spp_state_t s_ble_state = BLE_STATE_IDLE;
  * When phone scans for BLE devices, it receives this advertising data.
  */
 static esp_ble_adv_data_t adv_data = {
-    .set_scan_rsp = false,          // This is main advertising data, not scan response
-    .include_name = true,           // Include device name "NCLite-ESP32"
-    .include_txpower = true,        // Include TX power level for distance estimation
-    .min_interval = 0x0006,         // Min connection interval (7.5ms units) = 7.5ms
-    .max_interval = 0x0010,         // Max connection interval = 20ms
-    .appearance = 0x00,             // Generic device appearance
-    .manufacturer_len = 0,          // No manufacturer-specific data
+    /* A legacy advertising packet holds 31 bytes. Flags (3) + TX power (3) +
+     * connection-interval hint (6) + the 128-bit NUS UUID (18) + the name (13)
+     * is 43, so the stack cut it ("BTM_BleWriteAdvData, Partial data write into
+     * ADV") and phones did not always get the name - the board sometimes did
+     * not show up in a scan. Now the main packet carries flags + name + TX
+     * power (19 bytes) and the NUS UUID goes in the scan response (18 bytes):
+     * both fit whole. */
+    .set_scan_rsp = false,          // Main advertising packet
+    .include_name = true,           // Name: what the phone list and the app show
+    .include_txpower = true,        // TX power for distance estimation
+    .min_interval = 0,              // No connection-interval hint (saves 6 bytes)
+    .max_interval = 0,
+    .appearance = 0x00,
+    .manufacturer_len = 0,
     .p_manufacturer_data = NULL,
-    .service_data_len = 0,          // No service-specific data
+    .service_data_len = 0,
     .p_service_data = NULL,
-    .service_uuid_len = sizeof(adv_service_uuid128),  // Include NUS service UUID
-    .p_service_uuid = adv_service_uuid128,
+    .service_uuid_len = 0,          // UUID moved to the scan response
+    .p_service_uuid = NULL,
     .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),  // Discoverable, BLE only
 };
 
 /**
  * Scan Response Data
- * PURPOSE: Additional data sent when phone actively scans (vs passive scan)
- * Contains device name for phones that request more info after seeing adv packet.
+ * PURPOSE: Sent when the phone actively scans. Carries the NUS service UUID,
+ * so an app that filters by service still finds the device.
  */
 static esp_ble_adv_data_t scan_rsp_data = {
     .set_scan_rsp = true,           // This is scan response data
-    .include_name = true,           // Include device name
-    .include_txpower = true,        // Include TX power
+    .include_name = false,          // Name is already in the main packet
+    .include_txpower = false,
+    .service_uuid_len = sizeof(adv_service_uuid128),
+    .p_service_uuid = adv_service_uuid128,
 };
 
 /**
@@ -309,6 +318,7 @@ struct gatts_profile_inst {
     esp_bt_uuid_t char_tx_uuid;     // UUID for TX characteristic
     bool is_connected;              // True when phone is connected
     bool notify_enabled;            // True when phone has enabled notifications
+    TickType_t notify_since;        // Tick when notifications were enabled
 };
 
 /* Forward declaration of profile event handler */
@@ -605,9 +615,14 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
         conn_params.timeout = 400;
         esp_ble_gap_update_conn_params(&conn_params);
 
-        // Send connection notification to app (like Pico2W)
-        vTaskDelay(pdMS_TO_TICKS(500));
-        send_response("nclite_connected", 0, NULL);
+        // NO delay here. This runs on the Bluetooth stack's own task: a
+        // vTaskDelay(500) in this event froze the stack while the phone was
+        // still negotiating the connection (MTU, parameters, notifications),
+        // which gave "l2cble_start_conn_update ... still pending" and, on
+        // Android, GATT error 133 / failed connects. The WiFi product dropped
+        // it for the same reason. "nclite_connected" is sent below instead,
+        // once the phone has enabled notifications - so it is also actually
+        // delivered, which it was not before.
         break;
 
     case ESP_GATTS_DISCONNECT_EVT:
@@ -659,8 +674,11 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
             if (param->write.handle == gl_profile.descr_tx_handle && param->write.len == 2) {
                 uint16_t descr_value = param->write.value[1] << 8 | param->write.value[0];
                 if (descr_value == 0x0001) {
+                    gl_profile.notify_since = xTaskGetTickCount();
                     gl_profile.notify_enabled = true;
                     ESP_LOGI(TAG, "Notifications enabled");
+                    // The phone is ready to receive: say hello now.
+                    send_response("nclite_connected", 0, NULL);
                 } else if (descr_value == 0x0000) {
                     gl_profile.notify_enabled = false;
                     ESP_LOGI(TAG, "Notifications disabled");
@@ -938,6 +956,15 @@ esp_err_t ble_spp_send(const char *data, int len)
         return ESP_ERR_INVALID_ARG;
     }
 
+    // One notification carries at most MTU - 3 bytes. Say so plainly instead of
+    // the stack's "value_len > ESP_GATT_MAX_ATTR_LEN", so the message that was
+    // too long can be found.
+    if (len > BLE_MTU_SIZE - 3) {
+        ESP_LOGE(TAG, "Message too long for BLE (%d > %d bytes) - not sent: %.40s...",
+                 len, BLE_MTU_SIZE - 3, data);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
     // Send data as BLE notification (false = notify, not indicate)
     esp_err_t ret = esp_ble_gatts_send_indicate(gl_profile.gatts_if,
                                                  gl_profile.conn_id,
@@ -1005,6 +1032,21 @@ bool ble_spp_is_connected(void)
 bool ble_spp_notify_enabled(void)
 {
     return gl_profile.notify_enabled;
+}
+
+/**
+ * @brief How long notifications have been on, in ms (0 if they are off).
+ *
+ * Lets a caller wait until a phone that just enabled notifications is really
+ * listening, measured from the moment it enabled them - not from whenever the
+ * caller first happened to ask.
+ */
+uint32_t ble_spp_notify_age_ms(void)
+{
+    if (!gl_profile.notify_enabled) {
+        return 0;
+    }
+    return (uint32_t)((xTaskGetTickCount() - gl_profile.notify_since) * portTICK_PERIOD_MS);
 }
 
 /**

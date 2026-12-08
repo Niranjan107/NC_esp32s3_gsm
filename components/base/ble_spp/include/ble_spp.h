@@ -115,6 +115,11 @@ bool ble_spp_is_connected(void);
 bool ble_spp_notify_enabled(void);
 
 /**
+ * @brief How long notifications have been enabled, in ms (0 if they are off)
+ */
+uint32_t ble_spp_notify_age_ms(void);
+
+/**
  * @brief Get current BLE state
  *
  * @return Current BLE state

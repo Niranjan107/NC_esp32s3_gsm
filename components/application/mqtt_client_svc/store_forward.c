@@ -232,7 +232,7 @@ void sf_get_info(sf_info_t *out)
     /* How many more readings fit before eviction starts. Uses a realistic
      * record size rather than the 1500 B safety cap, and honours the headroom
      * the writer keeps free, so the number matches what actually happens. */
-    const uint32_t typical_rec = 400;
+    const uint32_t typical_rec = 415;  /* ~400 B reading + ~15 B "stored" field */
     uint32_t usable = (out->free_bytes > SF_HEADROOM)
                       ? (out->free_bytes - SF_HEADROOM) : 0;
     out->capacity_left = usable / typical_rec;

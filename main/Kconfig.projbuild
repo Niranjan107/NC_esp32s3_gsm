@@ -122,7 +122,7 @@ menu "NCLite CLEV4"
 
         config NCLE_WM_STALE_MS
             int "Last-known-weight freshness limit (ms)"
-            default 5000
+            default 3000
             range 1000 60000
             depends on NCLE_WM_ENABLE
             help
@@ -393,6 +393,28 @@ menu "NCLite CLEV4"
             help
                 Enable automatic rollback to previous firmware if new
                 firmware fails to boot properly.
+    endmenu
+
+    menu "Settings access"
+        config NCLE_ADVANCED_SETTINGS
+            bool "Expose the 3 individual delivery settings (format / ble_data / store_forward)"
+            default n
+            help
+                When DISABLED (the default), the per-setting commands
+                set_ble_data and set_store_forward are BLOCKED from every
+                source (app over BLE, USB console, and cloud over MQTT) - they
+                return a "blocked" response - and set_ble_format works only in
+                clv4. The only way to change the delivery behaviour is then the
+                set_mode profile command, with three known-good presets:
+                  gsm  - mqtt / auto   / app, cloud on, GSM radio (the default)
+                  wifi - mqtt / auto   / app, cloud on, WiFi radio
+                  clv4 - raw  / always / off, cloud off (BLE-only)
+                This keeps field users to three safe choices and stops the fine
+                settings being misconfigured. Same as the WiFi product.
+
+                Enable this ONLY when fine-grained control is genuinely needed;
+                the three commands then work as normal. set_mode and all the read
+                commands work regardless of this flag.
     endmenu
 
     menu "GSM Module (EC200U-CN)"

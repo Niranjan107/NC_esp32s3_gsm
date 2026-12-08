@@ -316,6 +316,50 @@ static inline bool is_printable_byte(uint8_t byte)
     return (byte >= 0x20 && byte <= 0x7E);
 }
 
+/* ---------------------------------------------------------------------------
+ * Wrong-baud warning (console only - the data sent is unchanged).
+ *
+ * The printable filter above keeps junk out of the weight, but that also hides
+ * a wrong WM baud rate: the junk is removed, and if nearly every byte is junk
+ * the console shows nothing at all - indistinguishable from a WM that is not
+ * connected. So the parser counts kept vs removed bytes over a short window and
+ * prints one warning when most of what arrived was junk.
+ *
+ * "Most" (junk > kept) rather than a plain count, because a correct scale may
+ * send a couple of control bytes (STX/ETX) with every weight - that is a small
+ * fraction of each frame and must not trigger the warning.
+ * ------------------------------------------------------------------------- */
+#define WM_JUNK_WINDOW_US   (5 * 1000 * 1000)   /* judge every 5 s of traffic */
+#define WM_JUNK_MIN_BYTES   20                  /* ignore a stray byte or two */
+
+static uint32_t s_junk_bytes = 0;
+static uint32_t s_good_bytes = 0;
+static int64_t  s_junk_window_start = 0;
+
+static void wm_note_byte(bool junk, int64_t ts_us)
+{
+    if (junk) {
+        s_stats.filtered_bytes++;
+        s_junk_bytes++;
+    } else {
+        s_good_bytes++;
+    }
+    if (s_junk_window_start == 0) {
+        s_junk_window_start = ts_us;
+    }
+    if (ts_us - s_junk_window_start >= WM_JUNK_WINDOW_US) {
+        if (s_junk_bytes >= WM_JUNK_MIN_BYTES && s_junk_bytes > s_good_bytes) {
+            ESP_LOGW(TAG, "%lu junk bytes removed (%lu good) in the last %d s "
+                          "- check the WM baud rate (set to %d)",
+                     (unsigned long)s_junk_bytes, (unsigned long)s_good_bytes,
+                     (int)(WM_JUNK_WINDOW_US / 1000000), (int)s_config.baud_rate);
+        }
+        s_junk_bytes = 0;
+        s_good_bytes = 0;
+        s_junk_window_start = ts_us;
+    }
+}
+
 /**
  * @brief Get byte value for end character enum
  * @return Byte value, or -1 for NONE (timeout only), or -2 for LF_CR (special)
@@ -523,13 +567,15 @@ static void wm_uart_process_byte(uint8_t byte, int64_t ts_us)
     }
 
     if (is_end_char(byte)) {
+        wm_note_byte(false, ts_us);
         process_wm_packet();
     } else if (is_printable_byte(byte)) {
+        wm_note_byte(false, ts_us);
         if (s_rx_index < sizeof(s_rx_buffer) - 1) {
             s_rx_buffer[s_rx_index++] = (char)byte;
         }
     } else {
-        s_stats.filtered_bytes++;
+        wm_note_byte(true, ts_us);
     }
 }
 
@@ -541,8 +587,12 @@ static void wm_uart_process_byte(uint8_t byte, int64_t ts_us)
 static void wm_soft_uart_byte_cb(const soft_uart_rmt_rx_t *rx, void *ctx)
 {
     (void)ctx;
-    /* Skip frames with invalid start/stop bits (line noise). */
-    if (rx->frame_err) return;
+    /* Skip frames with invalid start/stop bits (line noise, or a wrong baud
+     * rate) - but count them, so a wrong baud rate still shows in the log. */
+    if (rx->frame_err) {
+        wm_note_byte(true, rx->ts_us);
+        return;
+    }
     wm_uart_process_byte(rx->byte, rx->ts_us);
 }
 

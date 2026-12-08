@@ -43,7 +43,6 @@
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_log.h"
-#include "esp_timer.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 
@@ -104,6 +103,11 @@
 // network only through net_link, so it is identical to the WiFi product's copy.
 #ifdef CONFIG_NCLE_MQTT_ENABLE
 #include "mqtt_client_svc.h"
+#include "store_forward.h"   // sf_clear_all() for the firmware-change self-clean
+#include "local_pricing.h"   // standalone offline extract/print + self-test command
+#include "pricing.h"         // local rate chart + pricing (Part 2)
+#include "ncle_time.h"       // set_rtc: app-pushed clock (same pipeline as NTP)
+#include "esp_app_desc.h"   // esp_app_get_elf_sha256() for the firmware self-clean
 #endif
 #if defined(CONFIG_NCLE_OTA_ENABLE) && defined(CONFIG_NCLE_MQTT_ENABLE)
 #include "fota.h"            /* HTTPS-pull update; progress -> BLE + MQTT */
@@ -123,6 +127,11 @@
 #endif
 
 static const char *TAG = "NCLE_MAIN";
+
+#ifdef CONFIG_NCLE_MQTT_ENABLE
+static bool s_new_fw = false;   /* first boot of a new firmware image */
+static char s_app_id[33];       /* this image's ELF SHA-256 (truncated hex) */
+#endif
 
 // ============================================================================
 // Soft UART Loopback Smoke Test (Phase 1 development only)
@@ -414,6 +423,32 @@ static void command_output_callback(const char *data, size_t len)
     mqtt_svc_publish_resp(data, (int)len);
 }
 
+#ifdef CONFIG_NCLE_MQTT_ENABLE
+/* {"command":"set_rtc","datetime":"DD/MM/YY HH:MM"} - the app pushes its own
+ * clock so the connector has the date/time even with no network (NTP).
+ * Feeds the SAME pipeline as NTP: sets the system clock + marks time valid, so
+ * every later reading's NTP_DT fills from it. If the app sends nothing, the
+ * clock stays as-is (NTP if synced, else empty) - nothing breaks. */
+static void handle_set_rtc(cJSON *root)
+{
+    cJSON *jdt = cJSON_GetObjectItem(root, "datetime");
+    if (!cJSON_IsString(jdt) || !jdt->valuestring[0]) {
+        send_response("set_rtc", STATUS_ERR, "{\"error\":\"missing datetime\"}");
+        return;
+    }
+    if (ncle_time_set_manual(jdt->valuestring)) {
+        char date[12] = "", tm[8] = "", data[64];
+        ncle_time_now(date, sizeof(date), tm, sizeof(tm));
+        snprintf(data, sizeof(data),
+                 "{\"datetime\":\"%s %s\",\"source\":\"app\"}", date, tm);
+        send_response("set_rtc", STATUS_OK, data);
+    } else {
+        send_response("set_rtc", STATUS_ERR,
+                      "{\"error\":\"bad datetime, use DD/MM/YY HH:MM\"}");
+    }
+}
+#endif
+
 #ifdef CONFIG_NCLE_OTA_ENABLE
 /**
  * @brief Carry FOTA progress to every sink, and drive the busy LED.
@@ -537,22 +572,18 @@ static void ble_live_merged(const char *json, int len)
 /* "Is the app a delivery path right now?" - it has ENABLED NOTIFICATIONS, then
  * settled for APP_RELAY_SETTLE_MS, AND is set to receive readings. A client is
  * "connected" ~500 ms before it writes the CCCD and anything sent in that window
- * is lost, so until both hold readings are stored, then drained once it is
- * ready. Called only from the mqtt_svc task, so the static is single-threaded. */
+ * is lost, so until both hold readings wait in flash. Called from the MA and
+ * mqtt_svc tasks; it only reads state that ble_spp owns. */
 #define APP_RELAY_SETTLE_MS 1000
 static bool app_receiving(void)
 {
-    static int64_t enabled_since = 0;
-    if (!ble_spp_notify_enabled()) {
-        enabled_since = 0;              /* reset on disconnect / notify off */
+    /* Settled = notifications have been on for APP_RELAY_SETTLE_MS, timed from
+     * when the phone enabled them. (Timing it from the first time this was
+     * asked made the first reading after connecting look "not delivered".) */
+    if (ble_spp_notify_age_ms() < APP_RELAY_SETTLE_MS) {
         return false;
     }
-    int64_t now = esp_timer_get_time();
-    if (enabled_since == 0) {
-        enabled_since = now;            /* notifications just came on */
-    }
-    bool settled = (now - enabled_since) >= (APP_RELAY_SETTLE_MS * 1000);
-    return settled && ble_readings_enabled();
+    return ble_readings_enabled();
 }
 #endif
 #endif
@@ -746,6 +777,13 @@ static led_state_t led_link_state(int *code)
     static uint8_t    s_mode = 0xFF;
     static bool       s_failing = false;
     static TickType_t s_failing_since = 0;
+
+    /* clv4 (cloud off): app-only, the server is never reached on purpose, so
+     * there is nothing to report as connected or failing - same as BLE mode. */
+    if (!config_get_cloud_enabled()) {
+        s_mode = 0xFF;             /* leaving clv4 starts again from "connecting" */
+        return LED_STATE_HEARTBEAT;
+    }
 
     uint8_t mode = link_mode_current();
     if (mode != s_mode) {
@@ -1199,6 +1237,46 @@ void app_main(void)
     cmd_parser_init();
     ESP_LOGI(TAG, "Command parser initialized");
 
+#ifdef CONFIG_NCLE_MQTT_ENABLE
+    // New firmware? Decided HERE - settings are loaded, no radio started yet.
+    // A new image always starts on GSM (product decision 2026-12-08), so the
+    // stored radio is set to GSM before link_mode_start() reads it: the device
+    // boots straight into GSM, with no WiFi start + switch that a reset could
+    // interrupt. The rest of the self-clean (buffer, settings) runs in Step 9.7
+    // once storage is mounted; the firmware id is saved only after that, so an
+    // interrupted first boot simply repeats it.
+    {
+        esp_app_get_elf_sha256(s_app_id, sizeof(s_app_id));   // hex, truncated to fit
+        char last_id[33];
+        bool had = (config_get_fw_id(last_id, sizeof(last_id)) == ESP_OK);
+        s_new_fw = (!had || strcmp(last_id, s_app_id) != 0);
+        if (s_new_fw) {
+            ESP_LOGW(TAG, "New firmware image (%s -> %s)", had ? last_id : "(none)", s_app_id);
+#ifdef CONFIG_NCLE_GSM_ENABLE
+            uint8_t was = config_get_link_mode();
+            if (was != LINK_MODE_GSM) {
+                config_set_link_mode(LINK_MODE_GSM);
+                ESP_LOGW(TAG, "Self-clean: radio %s -> gsm (new firmware always starts on GSM)",
+                         was == LINK_MODE_WIFI ? "wifi" : "off");
+            }
+#endif
+        }
+    }
+#endif
+
+    // Standalone local-pricing self-test command ({"command":"local_test"}).
+    local_pricing_register_cmds();
+
+    // Local rate chart + WM calibration (Part 2): load from NVS + register the
+    // rate_chart_config / get_rate_config / set_wm_calibration commands.
+    pricing_init();
+    pricing_register_cmds();
+
+#ifdef CONFIG_NCLE_MQTT_ENABLE
+    // set_rtc: app pushes its clock over BLE/MQTT when NTP is unavailable.
+    cmd_parser_register("set_rtc", handle_set_rtc);
+#endif
+
 #if defined(CONFIG_NCLE_OTA_ENABLE) && defined(CONFIG_NCLE_MQTT_ENABLE)
     // Registered here, before anything can start an update: fota.c holds this
     // pointer for the life of the run, and progress emitted before it is set
@@ -1228,6 +1306,19 @@ void app_main(void)
 #ifdef CONFIG_NCLE_WM_ENABLE
     ESP_LOGI(TAG, "WM Module: Enabled");
     ESP_ERROR_CHECK(wm_uart_init());             // Initialize UART driver
+    // Sync the saved device_config onto the UART so the hardware matches what the
+    // app/cmd_parser reports. The wm_uart driver keeps its OWN separate NVS store,
+    // which can diverge from device_config (e.g. a partially-configured board) and
+    // leave the UART at the wrong baud until wm_port_config is re-sent. Guard on a
+    // valid baud so a blank/0 saved config can never force an invalid rate.
+    if (g_device_config.wm_config.baud_rate > 0) {
+      wm_uart_set_baud(g_device_config.wm_config.baud_rate);
+      wm_uart_set_model_id(g_device_config.wm_config.model);
+      wm_uart_set_stream_mode(g_device_config.wm_config.stream_mode);
+      ESP_LOGI(TAG, "WM config synced from device_config: model=%d baud=%lu",
+               g_device_config.wm_config.model,
+               (unsigned long)g_device_config.wm_config.baud_rate);
+    }
     wm_uart_set_activity_callback(on_activity);  // LED blinks when data received
 #ifdef CONFIG_NCLE_WM_VALIDATOR_ENABLE
     /* Keep WM running continuously so the validator has a steady byte stream
@@ -1280,6 +1371,19 @@ void app_main(void)
 #ifdef CONFIG_NCLE_MA_ENABLE
     ESP_LOGI(TAG, "MA Module: Enabled");
     ESP_ERROR_CHECK(ma_uart_init());             // Initialize UART driver
+    // Sync the saved device_config onto the UART (single source of truth). Without
+    // this the MA runs on ma_uart's own separate NVS defaults (baud 9600, model -1)
+    // which can differ from the configured value the app shows -> baud mismatch ->
+    // {"device":"ma","data":"","model":-1}. Guard on a valid baud. ma_port_config
+    // writes device_config too, so it always reflects the latest app configuration.
+    if (g_device_config.ma_config.baud_rate > 0) {
+      ma_uart_set_baud(g_device_config.ma_config.baud_rate);
+      ma_uart_set_model_id(g_device_config.ma_config.model);
+      ma_uart_set_stream_mode(g_device_config.ma_config.stream_mode);
+      ESP_LOGI(TAG, "MA config synced from device_config: model=%d baud=%lu",
+               g_device_config.ma_config.model,
+               (unsigned long)g_device_config.ma_config.baud_rate);
+    }
     ma_uart_set_activity_callback(on_activity);  // LED blinks when data received
     ESP_ERROR_CHECK(ma_uart_start());            // Start receive task
 #else
@@ -1292,6 +1396,16 @@ void app_main(void)
 #ifdef CONFIG_NCLE_PRINTER_ENABLE
     ESP_LOGI(TAG, "Printer Module: Enabled");
     ESP_ERROR_CHECK(printer_uart_init());        // Initialize UART driver
+    // Sync the saved device_config onto the printer UART (same reason as MA/WM:
+    // the driver keeps its own NVS store that can diverge from the configured
+    // value). Guard on a valid baud so a blank/0 config can't force a bad rate.
+    if (g_device_config.printer_config.baud_rate > 0) {
+      printer_uart_set_baud(g_device_config.printer_config.baud_rate);
+      printer_uart_set_parity(g_device_config.printer_config.parity);
+      ESP_LOGI(TAG, "Printer config synced from device_config: baud=%lu parity=%d",
+               (unsigned long)g_device_config.printer_config.baud_rate,
+               g_device_config.printer_config.parity);
+    }
     // Note: Printer doesn't need start() - it sends when commanded
 #else
     ESP_LOGI(TAG, "Printer Module: Disabled");
@@ -1436,21 +1550,53 @@ void app_main(void)
     mqtt_svc_set_app_present_fn(app_receiving);
 #endif
 
-    // Show the active delivery settings on boot, so a tester can read the mode
-    // straight off the log without sending get_mode.
-    ESP_LOGI(TAG, "Delivery settings: profile=%s format=%s ble_data=%s store_forward=%s",
-             config_mode_profile_name(config_get_mode_profile()),
-             config_ble_format_name(config_get_ble_format()),
-             config_ble_data_mode_name(config_get_ble_data_mode()),
-             config_store_forward_name(config_get_store_forward()));
-
     esp_err_t mqtt_ret = mqtt_svc_start();
     if (mqtt_ret != ESP_OK) {
         ESP_LOGW(TAG, "MQTT Module: start failed (0x%x)", mqtt_ret);
     }
+
+    // ========================================================================
+    // Step 9.7: Firmware self-clean (on every new firmware image) - same as WiFi
+    // ========================================================================
+    // On the first boot of a NEW firmware image, reset the delivery settings to
+    // the defaults (the gsm profile, cloud on) and clear the stored-data buffer -
+    // so an update never runs on stale settings or flushes readings in an old
+    // format. The radio goes back to GSM too (product decision 2026-12-08:
+    // "always gsm whenever we load the program") - even from wifi. WiFi
+    // details and the meter/printer config are KEPT. A plain restart changes
+    // nothing: the device comes back in the mode it was in.
+    //
+    // "New image" is detected by the app's ELF SHA-256 (esp_app_get_elf_sha256),
+    // which changes on EVERY build - so this fires on every build+flash and every
+    // FOTA, even when the version string is unchanged. It does NOT fire on a plain
+    // reboot or a re-flash of the identical .bin (same hash). Runs after MQTT
+    // start so the store-and-forward buffer is mounted.
+    {
+        if (s_new_fw) {   /* detected at Step 4, before any radio started */
+            ESP_LOGW(TAG, "Self-clean: reset delivery settings + clear buffer");
+            config_set_mode_profile(MODE_PROFILE_GSM);
+            config_set_ble_format(DEFAULT_BLE_DATA_FORMAT);
+            config_set_ble_data_mode(DEFAULT_BLE_DATA_MODE);
+            config_set_store_forward(DEFAULT_STORE_FORWARD);
+            config_set_cloud_enabled(DEFAULT_CLOUD_ENABLED);   /* cloud on */
+            uint32_t cleared = sf_clear_all();
+            ESP_LOGW(TAG, "Self-clean: cleared %lu stored reading(s)", (unsigned long)cleared);
+            /* The radio was already set to GSM at Step 4, before it started. */
+            config_set_fw_id(s_app_id);
+        }
+    }
 #else
     ESP_LOGI(TAG, "MQTT Module: Disabled");
 #endif
+
+    // Show the active delivery settings on boot, so a tester can read the mode
+    // straight off the log without sending get_mode.
+    ESP_LOGI(TAG, "Delivery settings: profile=%s format=%s ble_data=%s store_forward=%s cloud=%s",
+             config_mode_profile_name(config_get_mode_profile()),
+             config_ble_format_name(config_get_ble_format()),
+             config_ble_data_mode_name(config_get_ble_data_mode()),
+             config_store_forward_name(config_get_store_forward()),
+             config_get_cloud_enabled() ? "on" : "off");
 
     // ========================================================================
     // Step 10: Start console task

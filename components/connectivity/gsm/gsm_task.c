@@ -4,7 +4,6 @@
 
 #include <string.h>
 #include "esp_log.h"
-#include "esp_system.h"      /* esp_restart - SIM recovery backstop */
 #include "esp_timer.h"       /* BLE status heartbeat timing */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -55,13 +54,20 @@ static uint8_t            s_unanswered_polls = 0;
 static uint8_t            s_sim_absent_polls = 0;
 #define GSM_SIM_RESET_AFTER_POLLS  3
 
-/* How many modem power cycles to try before rebooting the ESP32 itself. The
- * reboot is the backstop for a SIM swapped while running: it drives the whole
- * board through the same power-up path a human would, so nobody has to switch
- * the machine off. Deliberately generous, so an empty SIM holder spends about
- * 2 minutes failing rather than entering a reboot loop. */
-static uint8_t            s_sim_recovery_attempts = 0;
-#define GSM_SIM_REBOOT_AFTER_ATTEMPTS  4
+/* Modem power cycles tried so far for a missing SIM. The first few run at the
+ * fast rate above (~1 min apart); after GSM_SIM_FAST_ATTEMPTS the device keeps
+ * trying for ever, but slowly (~5 min apart), so a SIM put in later is still
+ * picked up.
+ *
+ * The ESP32 is NEVER restarted for a missing SIM (decision 2026-12-08). An
+ * ESP32 restart does not cut the modem's power - the log after one shows
+ * "Module already ON!" - so it never made the modem re-read the slot; only
+ * the modem power cycle does. What the restart did do was wipe the clock
+ * (set_rtc / SNTP), drop the phone's BLE link and risk cutting a reading or a
+ * print short - every ~4 minutes, for ever, on a board left without a SIM. */
+static uint16_t           s_sim_recovery_attempts = 0;
+#define GSM_SIM_FAST_ATTEMPTS        4
+#define GSM_SIM_SLOW_AFTER_POLLS    20   /* ~5 min between later power cycles */
 
 /* Data link up (IP assigned) but nothing gets through - ping AND HTTP both
  * failed. Typically a SIM with no data balance. Re-tested every
@@ -248,8 +254,11 @@ static void poll_and_report(void)
             /* Value already refreshed by the unconditional read above. */
             gsm_sim_status_t now = s_last_status.sim_status;
 
+            uint8_t polls_needed = (s_sim_recovery_attempts < GSM_SIM_FAST_ATTEMPTS)
+                                   ? GSM_SIM_RESET_AFTER_POLLS
+                                   : GSM_SIM_SLOW_AFTER_POLLS;
             if (now != GSM_SIM_READY &&
-                ++s_sim_absent_polls >= GSM_SIM_RESET_AFTER_POLLS) {
+                ++s_sim_absent_polls >= polls_needed) {
                 s_sim_absent_polls = 0;
                 s_sim_recovery_attempts++;
 
@@ -269,20 +278,14 @@ static void poll_and_report(void)
                 gsm_sim_cache_invalidate();
                 now = gsm_get_sim_status();
 
-                /* Last resort: if power-cycling the modem never recovers the
-                 * SIM, reboot the ESP32. That drives the whole board through
-                 * the same power-up path a human would, so a SIM swapped in
-                 * the field recovers without anyone having to switch the
-                 * machine off. Only after several failed attempts, and only
-                 * when the modem is otherwise healthy - a genuinely empty
-                 * holder must not put the device in a reboot loop. */
+                /* No ESP32 restart - see s_sim_recovery_attempts. Just slow
+                 * down, and keep the clock, the BLE link and the offline
+                 * receipt path running. */
                 if (now != GSM_SIM_READY &&
-                    s_sim_recovery_attempts >= GSM_SIM_REBOOT_AFTER_ATTEMPTS) {
-                    ESP_LOGE(TAG, "SIM not recovered after %u power cycles - "
-                                  "restarting device",
+                    s_sim_recovery_attempts == GSM_SIM_FAST_ATTEMPTS) {
+                    ESP_LOGW(TAG, "SIM not recovered after %u modem power cycles - "
+                                  "retrying every ~5 min (device keeps running offline)",
                              (unsigned)s_sim_recovery_attempts);
-                    vTaskDelay(pdMS_TO_TICKS(1000));   /* let the log flush */
-                    esp_restart();
                 }
             }
 

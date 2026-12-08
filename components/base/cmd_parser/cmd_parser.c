@@ -153,7 +153,7 @@ static cmd_output_callback_t s_output_callback = NULL;
  * Set by: cmd_parser_register(), called from each connectivity component's init
  * Used by: parse_and_process_commands(), AFTER every built-in command is tried
  */
-#define CMD_REG_MAX 8
+#define CMD_REG_MAX 16
 
 typedef struct {
     const char   *name;
@@ -307,6 +307,15 @@ void send_response(const char *msg, int status_code, const char *data)
     }
 }
 
+/* Radio selection for set_mode gsm/wifi, registered by link_mode. NULL in a
+ * product with no radios: set_mode then changes the delivery settings only. */
+static cmd_link_select_fn_t s_link_select = NULL;
+
+void cmd_parser_set_link_select_fn(cmd_link_select_fn_t fn)
+{
+    s_link_select = fn;
+}
+
 /**
  * @brief Register a command owned by a component outside base. See cmd_parser.h.
  */
@@ -436,17 +445,72 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
          strcmp(cmd, CMD_SET_STORE_FORWARD) == 0 ||
          /* set_mode bundles ble_data + store_forward (both above) in one shot,
           * so it is at least as risky - a per-site decision, BLE/console only. */
-         strcmp(cmd, CMD_SET_MODE) == 0 ||
-         /* set_link_mode tears down the link the command arrived on. Sent over
-          * MQTT it would cut its own delivery path, and if the new mode cannot
-          * connect - wrong WiFi password, no router - the device is left
-          * unreachable from the cloud with nobody on site expecting it. The
-          * operator has to be in BLE range to switch, which is exactly where
-          * they need to be to fix it if the switch goes wrong.
-          * get_link_mode stays allowed: reading the mode is harmless. */
-         strcmp(cmd, CMD_SET_LINK_MODE) == 0)) {
+         /* It also switches the radio (gsm/wifi) or stops the cloud (clv4),
+          * so over MQTT it would cut the link it arrived on - and if the new
+          * radio cannot connect, leave the device unreachable with nobody on
+          * site. The operator must be in BLE range, which is where they need
+          * to be to fix a switch that goes wrong. get_mode stays allowed. */
+         strcmp(cmd, CMD_SET_MODE) == 0)) {
         ESP_LOGW(TAG, "Command '%s' blocked over MQTT (BLE/console only)", cmd);
         send_response("command_not_allowed_remotely", STATUS_ERR, NULL);
+        cJSON_Delete(root);
+        return;
+    }
+#endif
+
+    /* Individual delivery settings are gated behind NCLE_ADVANCED_SETTINGS. When
+     * that flag is OFF (the default), set_ble_data / set_store_forward are
+     * blocked from EVERY source - the only way to change delivery is then the
+     * set_mode profile command (clv4|wifi|gsm). This keeps field users to three
+     * safe presets; enable the flag in menuconfig for fine-grained control.
+     * set_mode and the read commands are never gated. Same as the WiFi product. */
+#ifndef CONFIG_NCLE_ADVANCED_SETTINGS
+    if (strcmp(cmd, CMD_SET_BLE_DATA)      == 0 ||
+        strcmp(cmd, CMD_SET_STORE_FORWARD) == 0) {
+        ESP_LOGW(TAG, "Command '%s' blocked - individual settings disabled (use set_mode)", cmd);
+        send_response("blocked", STATUS_ERR,
+                      "\"individual settings disabled - use set_mode (clv4|wifi|gsm)\"");
+        cJSON_Delete(root);
+        return;
+    }
+    /* set_ble_format is allowed ONLY in clv4 (cloud off): there the app is the
+     * only delivery path and may need raw vs mqtt shape. In gsm/wifi the cloud
+     * requires the mqtt shape, so format stays locked (blocked). Default in
+     * clv4 is raw; the user may select mqtt. */
+    if (strcmp(cmd, CMD_SET_BLE_FORMAT) == 0 && config_get_cloud_enabled()) {
+        ESP_LOGW(TAG, "Command 'set_ble_format' blocked - only available in clv4 mode");
+        send_response("blocked", STATUS_ERR,
+                      "\"set_ble_format only available in clv4 mode\"");
+        cJSON_Delete(root);
+        return;
+    }
+#endif
+
+    /* Individual delivery settings are gated behind NCLE_ADVANCED_SETTINGS. When
+     * that flag is OFF (the default), set_ble_format / set_ble_data /
+     * set_store_forward are blocked from EVERY source - the only way to change
+     * delivery is then the set_mode profile command (clv4|wifi). This keeps
+     * field users to two safe presets; enable the flag in menuconfig for
+     * fine-grained control. set_mode and the read commands are never gated. */
+#ifndef CONFIG_NCLE_ADVANCED_SETTINGS
+    /* ble_data and store_forward are blocked from EVERY source - the only way
+     * to change them is the set_mode profile command. */
+    if (strcmp(cmd, CMD_SET_BLE_DATA)      == 0 ||
+        strcmp(cmd, CMD_SET_STORE_FORWARD) == 0) {
+        ESP_LOGW(TAG, "Command '%s' blocked - individual settings disabled (use set_mode)", cmd);
+        send_response("blocked", STATUS_ERR,
+                      "\"individual settings disabled - use set_mode (clv4|wifi)\"");
+        cJSON_Delete(root);
+        return;
+    }
+    /* set_ble_format is allowed ONLY in clv4 (cloud off): there the app is the
+     * only delivery path and may need raw vs mqtt shape. In wifi the cloud
+     * requires the mqtt shape, so format stays locked (blocked). Default in
+     * clv4 is raw; the user may select mqtt. */
+    if (strcmp(cmd, CMD_SET_BLE_FORMAT) == 0 && config_get_cloud_enabled()) {
+        ESP_LOGW(TAG, "Command 'set_ble_format' blocked - only available in clv4 mode");
+        send_response("blocked", STATUS_ERR,
+                      "\"set_ble_format only available in clv4 mode\"");
         cJSON_Delete(root);
         return;
     }
@@ -521,6 +585,8 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
             // this shows but the paper is blank, the data arrived fine and the
             // fault is the printer/hardware (not the WM/MA/cloud path).
             ESP_LOGI(TAG, "Receipt content >>>\n%s\n<<< end receipt", receipt_data);
+            // Font size (Font B, matching the offline receipt) is set inside
+            // printer_print_with_special_chars() - after its reset, so it sticks.
             if (printer_print_with_special_chars(receipt_data)) {
                 send_response("print_receipt_success", STATUS_OK, NULL);
             } else {
@@ -880,14 +946,17 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
         send_response("get_ble_format", STATUS_OK, r);
     }
     /*-------------------------------------------------------------------------
-     * Product-mode profile - one command sets format + ble_data + store_forward
-     * to a known combo (and reports exactly what it set). The three settings
-     * stay independently overridable afterward.
-     *   clv4 - format=raw,  ble_data=always, store_forward=off (clears buffer)
-     *   wifi - format=mqtt, ble_data=auto,   store_forward=app
-     *   gsm  - the same settings as wifi (the default)
+     * Product-mode profile - the one delivery command field staff use. Sets
+     * format + ble_data + store_forward + cloud to a known combo, and for gsm
+     * and wifi also selects the radio (and reports exactly what it set):
+     *   gsm  - format=mqtt, ble_data=auto,   store_forward=app, cloud on,  GSM
+     *   wifi - format=mqtt, ble_data=auto,   store_forward=app, cloud on,  WiFi
+     *          (refused if no WiFi network is saved: send wifi_config first)
+     *   clv4 - format=raw,  ble_data=always, store_forward=off, cloud OFF,
+     *          GSM and WiFi both off (clears the buffer)
      *
-     * Delivery settings only: it does not switch the radio, set_link_mode does.
+     * The reply goes out first; a radio switch then runs in the background and
+     * takes up to ~30 s. Refused over MQTT (see the block list above).
      *
      * JSON: {"command":"set_mode","mode":"gsm"}#   (clv4|wifi|gsm)
      *-----------------------------------------------------------------------*/
@@ -897,19 +966,50 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
             send_response("set_mode", STATUS_ERR, "\"missing mode\"");
         } else {
             uint8_t prof, fmt, bd, sf;
+            bool cloud;
+            const char *link = NULL;          /* radio to select, NULL = keep */
             if (strcmp(mode->valuestring, "clv4") == 0) {
+                /* BLE-only: cloud OFF so no reading reaches the server, and
+                 * both radios off - the phone is the only path. */
                 prof = MODE_PROFILE_CLV4;
-                fmt = BLE_FMT_RAW;  bd = BLE_DATA_ALWAYS; sf = SF_OFF;
+                fmt = BLE_FMT_RAW;  bd = BLE_DATA_ALWAYS; sf = SF_OFF; cloud = false;
+                link = "off";
             } else if (strcmp(mode->valuestring, "wifi") == 0) {
                 prof = MODE_PROFILE_WIFI;
-                fmt = BLE_FMT_MQTT; bd = BLE_DATA_AUTO;   sf = SF_APP;
+                fmt = BLE_FMT_MQTT; bd = BLE_DATA_AUTO;   sf = SF_APP; cloud = true;
+                link = "wifi";
             } else if (strcmp(mode->valuestring, "gsm") == 0) {
                 prof = MODE_PROFILE_GSM;
-                fmt = BLE_FMT_MQTT; bd = BLE_DATA_AUTO;   sf = SF_APP;
+                fmt = BLE_FMT_MQTT; bd = BLE_DATA_AUTO;   sf = SF_APP; cloud = true;
+                link = "gsm";
             } else {
                 send_response("set_mode", STATUS_ERR, "\"invalid mode\"");
                 goto set_mode_done;
             }
+
+            /* Check the radio can be selected BEFORE changing anything, so a
+             * refused set_mode leaves the device exactly as it was. */
+            const char *wifi_saved = NULL;    /* reported for set_mode wifi only */
+            if (link && s_link_select) {
+                esp_err_t chk = s_link_select(link, false, NULL);
+                if (strcmp(link, "wifi") == 0) {
+                    wifi_saved = (chk == ESP_ERR_INVALID_STATE) ? "not_saved" : "saved";
+                }
+                if (chk == ESP_ERR_INVALID_STATE) {
+                    /* No WiFi saved: allowed. The app asks for the name and
+                     * password next and sends wifi_config, which connects at
+                     * once now that WiFi is running. */
+                } else if (chk == ESP_ERR_NOT_FINISHED) {
+                    send_response("set_mode", STATUS_ERR,
+                                  "\"busy - a mode switch is still running\"");
+                    goto set_mode_done;
+                } else if (chk != ESP_OK) {
+                    send_response("set_mode", STATUS_ERR,
+                                  "\"mode not available in this build\"");
+                    goto set_mode_done;
+                }
+            }
+
             unsigned long cleared = 0;
 #ifdef CONFIG_NCLE_MQTT_ENABLE
             if (sf == SF_OFF) {
@@ -920,40 +1020,60 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
             config_set_ble_format(fmt);
             config_set_ble_data_mode(bd);
             config_set_store_forward(sf);
-            static char r[176];
-            snprintf(r, sizeof(r),
+            config_set_cloud_enabled(cloud);   /* mqtt task stops/starts the broker */
+
+            bool switching = false;
+            if (link && s_link_select) {
+                s_link_select(link, true, &switching);
+            }
+
+            static char r[256];
+            int rn = snprintf(r, sizeof(r),
                      "{\"mode\":\"%s\",\"format\":\"%s\",\"ble_data\":\"%s\","
-                     "\"store_forward\":\"%s\",\"cleared\":%lu}",
+                     "\"store_forward\":\"%s\",\"cloud\":\"%s\",\"cleared\":%lu,"
+                     "\"state\":\"%s\"",
                      mode->valuestring, config_ble_format_name(fmt),
                      config_ble_data_mode_name(bd),
-                     config_store_forward_name(sf), cleared);
-            ESP_LOGW(TAG, "Mode '%s' applied (format=%s ble_data=%s store_forward=%s)",
+                     config_store_forward_name(sf), cloud ? "on" : "off", cleared,
+                     switching ? "switching" : "done");
+            if (wifi_saved && rn > 0 && rn < (int)sizeof(r)) {
+                rn += snprintf(r + rn, sizeof(r) - rn, ",\"wifi\":\"%s\"", wifi_saved);
+            }
+            if (rn > 0 && rn < (int)sizeof(r) - 1) {
+                r[rn] = '}';
+                r[rn + 1] = '\0';
+            }
+            ESP_LOGW(TAG, "Mode '%s' applied (format=%s ble_data=%s store_forward=%s cloud=%s%s)",
                      mode->valuestring, config_ble_format_name(fmt),
-                     config_ble_data_mode_name(bd), config_store_forward_name(sf));
+                     config_ble_data_mode_name(bd), config_store_forward_name(sf),
+                     cloud ? "on" : "off", switching ? ", radio switching" : "");
             send_response("set_mode_success", STATUS_OK, r);
         }
     set_mode_done: ;
     }
-    /* All three delivery settings in one line + the profile name. wifi and gsm
-     * share their settings, so which of the two is reported comes from what
-     * set_mode stored; "custom" means a setting was changed by hand since. */
+    /* The profile name, the settings it stands for, the cloud flag and the
+     * radio. clv4 is keyed off cloud-off (the format may be switched in clv4
+     * and it stays clv4); gsm vs wifi comes from the radio that is selected.
+     * "custom" means a setting was changed by hand (advanced builds only). */
     else if (strcmp(cmd, CMD_GET_MODE) == 0) {
         uint8_t fmt = config_get_ble_format();
         uint8_t bd  = config_get_ble_data_mode();
         uint8_t sf  = config_get_store_forward();
-        uint8_t prof = config_get_mode_profile();
+        bool cloud  = config_get_cloud_enabled();
+        uint8_t lm  = config_get_link_mode();
         const char *profile = "custom";
-        if (fmt == BLE_FMT_RAW && bd == BLE_DATA_ALWAYS && sf == SF_OFF) {
+        if (bd == BLE_DATA_ALWAYS && sf == SF_OFF && !cloud) {
             profile = "clv4";
-        } else if (fmt == BLE_FMT_MQTT && bd == BLE_DATA_AUTO && sf == SF_APP) {
-            profile = (prof == MODE_PROFILE_WIFI) ? "wifi" : "gsm";
+        } else if (fmt == BLE_FMT_MQTT && bd == BLE_DATA_AUTO && sf == SF_APP && cloud) {
+            profile = (lm == LINK_MODE_WIFI) ? "wifi" : "gsm";
         }
-        static char r[176];
+        static char r[224];
         snprintf(r, sizeof(r),
                  "{\"mode\":\"%s\",\"format\":\"%s\",\"ble_data\":\"%s\","
-                 "\"store_forward\":\"%s\"}",
+                 "\"store_forward\":\"%s\",\"cloud\":\"%s\",\"radio\":\"%s\"}",
                  profile, config_ble_format_name(fmt),
-                 config_ble_data_mode_name(bd), config_store_forward_name(sf));
+                 config_ble_data_mode_name(bd), config_store_forward_name(sf),
+                 cloud ? "on" : "off", config_link_mode_name(lm));
         send_response("get_mode", STATUS_OK, r);
     }
     else if (strcmp(cmd, CMD_FOTA_ROLLBACK) == 0) {
@@ -1541,10 +1661,6 @@ static void process_self_diagnosis(void)
  */
 static void process_diag(void)
 {
-    // Current WM/MA/printer config (incl. parity) as a JSON object.
-    static char cfg_json[RESPONSE_BUF_SIZE];
-    config_get_json(cfg_json, sizeof(cfg_json));
-
     // Connectivity status, asked FROM the active link rather than read out of a
     // transport we assume is there. On this product that is wifi_sta reporting
     // ssid/ip/rssi; on the GSM product it will be the gsm component reporting
@@ -1583,15 +1699,30 @@ static void process_diag(void)
     // "always" with the buffer off is the "app" mode - report it as it was set.
     const char *bd_name = config_ble_data_mode_name(config_get_ble_data_mode());
     const char *sf_name = config_store_forward_name(config_get_store_forward());
+
+    // Battery snapshot - same "battery":{"pct":...} as the WiFi product, so a
+    // periodic diag poll also carries the charge level. (The WiFi product adds
+    // "state" from its charge-detect pins; that is not ported to GSM yet.)
+    static char batt_json[48];
+#ifdef CONFIG_NCLE_BATTERY_ENABLE
+    snprintf(batt_json, sizeof(batt_json), "{\"pct\":%d}", battery_get_percentage());
+#else
+    snprintf(batt_json, sizeof(batt_json), "{\"enabled\":false}");
+#endif
+
+    // Connectivity snapshot only - the same shape as the WiFi product. The full
+    // "config" block was removed so the whole reply fits in ONE BLE notification
+    // (one notify carries ~497 bytes; the old reply was ~780 and failed with
+    // ESP_ERR_INVALID_SIZE, so the app got nothing). The WM/MA/printer config is
+    // available in full via get_current_config.
     static char diag_buf[RESPONSE_BUF_SIZE + 512];
     int len = snprintf(diag_buf, sizeof(diag_buf),
              "{\"device\":\"diag\",\"device_id\":\"%012llx\",\"link\":\"%s\","
-             "\"%s\":%s,\"mqtt\":%s,\"ble_data\":\"%s\",\"ble_format\":\"%s\","
-             "\"store_forward\":\"%s\",\"config\":%s}\n",
+             "\"%s\":%s,\"mqtt\":%s,\"battery\":%s,\"ble_data\":\"%s\","
+             "\"ble_format\":\"%s\",\"store_forward\":\"%s\"}\n",
              (unsigned long long)get_unique_id(), link_name,
-             link_name, link_json, mqtt_json, bd_name,
-             config_ble_format_name(config_get_ble_format()),
-             sf_name, cfg_json);
+             link_name, link_json, mqtt_json, batt_json, bd_name,
+             config_ble_format_name(config_get_ble_format()), sf_name);
 
     // Output to USB console
     printf("%s", diag_buf);

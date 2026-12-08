@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "esp_err.h"
 #include "common.h"
 
@@ -99,31 +100,43 @@ extern "C" {
 // Buffered readings are flushed to the cloud on reconnect and deleted only
 // after the broker's PUBACK. Independent of the BLE format and mode.
 //
-//   APP (default) - broker down + app receiving -> DON'T store (the app carries
-//                   it to the server, so the connector keeps no copy and the
-//                   server is not sent it twice). Broker down + no app -> store.
-//   FLASH         - ALWAYS store when the broker is down (ignores the app). The
+//   APP (default) - every reading is stored first. Broker down + app receiving
+//                   -> it goes to the app and is deleted straight after sending
+//                   (the app carries it to the server). No app -> it stays stored.
+//   FLASH         - every reading is stored first and waits for the broker. The
 //                   connector guarantees cloud delivery itself.
 //   OFF           - NEVER store. For a site with no internet at all, where the
 //                   app is the only delivery path. Turning it off also clears
 //                   any stranded buffered data.
 //
-// Whatever this says, link_mode=off never stores: no internet, ever.
+// link_mode=off has no internet, so it stores only in APP mode with the MQTT BLE
+// format, where the app can collect the reading later.
 #define SF_OFF                      0
 #define SF_FLASH                    1
 #define SF_APP                      2
 #define DEFAULT_STORE_FORWARD       SF_APP
 
-// Product-mode profile, set by set_mode. A shortcut for the three delivery
-// settings above - it does NOT choose the radio (that is link_mode below).
-//   CLV4 - format=raw,  ble_data=always, store_forward=off
-//   WIFI - format=mqtt, ble_data=auto,   store_forward=app
-//   GSM  - the same settings as WIFI. The default.
-// WIFI and GSM cannot be told apart from the settings, so the name is stored.
+// Product-mode profile, set by set_mode - the one command field staff use. It
+// sets the three delivery settings above, the cloud flag below, and (for gsm and
+// wifi) which radio runs:
+//   CLV4 - format=raw,  ble_data=always, store_forward=off, cloud OFF, GSM and
+//          WiFi both off. No reading reaches the server; the phone only.
+//   WIFI - format=mqtt, ble_data=auto,   store_forward=app, cloud on, WiFi radio
+//   GSM  - format=mqtt, ble_data=auto,   store_forward=app, cloud on, GSM radio.
+//          The default.
 #define MODE_PROFILE_CLV4           0
 #define MODE_PROFILE_WIFI           1
 #define MODE_PROFILE_GSM            2
 #define DEFAULT_MODE_PROFILE        MODE_PROFILE_GSM
+
+// Cloud uplink on/off. This is what makes "clv4" a TRUE BLE-only profile.
+//   true  (default) - the broker may connect and readings reach the server
+//                     (the "gsm" and "wifi" profiles).
+//   false           - the broker is never started; NO reading reaches the
+//                     server, even if a radio were up. Readings go to the
+//                     app only (the "clv4" profile). set_mode flips this
+//                     together with the three settings above.
+#define DEFAULT_CLOUD_ENABLED       true
 
 // Which connectivity stack is running. Exactly one, ever.
 //
@@ -160,6 +173,7 @@ typedef struct {
     uint8_t link_mode;                  // LINK_MODE_GSM / _WIFI / _OFF
     uint8_t ble_data_format;            // BLE_FMT_RAW / _MQTT
     uint8_t mode_profile;               // MODE_PROFILE_CLV4 / _WIFI / _GSM
+    bool    cloud_enabled;              // true=cloud allowed (gsm/wifi), false=BLE-only (clv4)
 } device_config_t;
 
 // Global device configuration (extern)
@@ -191,6 +205,16 @@ const char *config_ble_format_name(uint8_t format);
 esp_err_t config_set_mode_profile(uint8_t profile);
 uint8_t   config_get_mode_profile(void);
 const char *config_mode_profile_name(uint8_t profile);
+
+// Firmware-identity marker for the on-flash self-clean. Holds the app-image hash
+// the device last booted (empty + error if never saved), so ANY new build/flash
+// is detected - not just a version-string change. get reads it; set stores it.
+esp_err_t config_get_fw_id(char *out, size_t sz);
+esp_err_t config_set_fw_id(const char *id);
+
+// Cloud uplink on/off (true = cloud allowed "gsm"/"wifi", false = BLE-only "clv4")
+esp_err_t config_set_cloud_enabled(bool enabled);
+bool      config_get_cloud_enabled(void);
 
 // Which connectivity stack runs (LINK_MODE_GSM / _WIFI / _OFF).
 // Setting this only records the choice - link_mode_switch() does the work of

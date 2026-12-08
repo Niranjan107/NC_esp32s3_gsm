@@ -29,6 +29,7 @@
 #include "lwip/inet.h"
 #include "esp_http_client.h"
 #include "net_link.h"        /* the contract the application layer talks to */
+#include "ncle_time.h"       /* start the SNTP clock once PPP has an IP */
 #include "gsm_task.h"        /* cached status for status_json */
 
 static const char *TAG = "GSM";
@@ -262,6 +263,10 @@ static void gsm_ip_event_handler(void *arg, esp_event_base_t base,
             ESP_LOGI(TAG, "  DNS1    : " IPSTR, IP2STR(&dns1.ip.u_addr.ip4));
             ESP_LOGI(TAG, "  DNS2    : " IPSTR, IP2STR(&dns2.ip.u_addr.ip4));
             s_ppp_got_ip = true;
+            /* We now have a route to the internet - start the SNTP clock so
+             * readings can be stamped with NTP_DT (the board has no RTC).
+             * Same call the WiFi side makes on its Got IP; it only inits once. */
+            ncle_time_sync_start();
             break;
         }
         case IP_EVENT_PPP_LOST_IP:
@@ -1350,9 +1355,35 @@ esp_err_t gsm_power_on(void)
     return ESP_OK;
 }
 
+static bool gsm_check_at_response(void);
+
 esp_err_t gsm_power_off(void)
 {
-    ESP_LOGI(TAG, "Power OFF sequence...");
+    /* Prefer the modem's own shutdown command over PWRKEY. PWRKEY is a toggle
+     * and a pulse that is too short is ignored: on hardware the modem was seen
+     * still answering "AT" 30 s after a PWRKEY "Power OFF complete". AT+QPOWD
+     * is not a toggle, and we can confirm it worked - the modem stops
+     * answering. PWRKEY stays as the fallback. */
+    if (s_dce != NULL) {
+        if (!gsm_check_at_response()) {
+            /* Not answering = already off. Pulsing now could switch it ON. */
+            ESP_LOGI(TAG, "Power OFF: modem not answering - already off");
+            return ESP_OK;
+        }
+        ESP_LOGI(TAG, "Power OFF (AT+QPOWD=1)...");
+        char resp[64];
+        gsm_send_at_command("+QPOWD=1", resp, sizeof(resp), 3000);
+        for (int i = 0; i < 15; i++) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            if (!gsm_check_at_response()) {
+                ESP_LOGI(TAG, "Power OFF complete (modem stopped answering)");
+                return ESP_OK;
+            }
+        }
+        ESP_LOGW(TAG, "Modem still answering after AT+QPOWD - trying PWRKEY");
+    }
+
+    ESP_LOGI(TAG, "Power OFF sequence (PWRKEY)...");
 
     gpio_set_level(GSM_PWRKEY_PIN, 0);
     vTaskDelay(pdMS_TO_TICKS(800));
@@ -1567,6 +1598,69 @@ esp_err_t gsm_init(void)
         s_uart_mutex = NULL;
     }
     return ESP_FAIL;
+}
+
+/**
+ * @brief Make sure the modem is OFF, without ever switching it on.
+ *
+ * For a device that boots in clv4 (no radio). The ESP32's own reset can pulse
+ * PWRKEY and wake the modem, which then sits idle draining the battery. PWRKEY
+ * is a toggle - the same pulse switches it on or off - so pulsing blindly could
+ * turn ON a modem that was off. This asks first ("AT"), for long enough to
+ * catch a modem still booting, and pulses only if it answers.
+ *
+ * Opens the modem UART just for the check and closes it again; no PPP, no
+ * event handlers. Must not run while gsm_init() owns the modem.
+ *
+ * @return ESP_OK (modem off, either way); ESP_ERR_INVALID_STATE if GSM is
+ *         running; ESP_FAIL if the UART could not be opened.
+ */
+esp_err_t gsm_ensure_off(void)
+{
+    if (s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_uart_mutex == NULL) {
+        s_uart_mutex = xSemaphoreCreateMutex();
+        if (s_uart_mutex == NULL) {
+            return ESP_FAIL;
+        }
+    }
+
+    gsm_gpio_init();
+    esp_err_t err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+    if (gsm_modem_init() != ESP_OK) {
+        vSemaphoreDelete(s_uart_mutex);
+        s_uart_mutex = NULL;
+        return ESP_FAIL;
+    }
+
+    /* A modem woken by the reset needs several seconds before it answers, so
+     * keep asking for up to ~15 s rather than concluding "off" too early. */
+    bool on = false;
+    for (int i = 0; i < 15 && !on; i++) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        on = gsm_check_at_response();
+    }
+
+    if (on) {
+        ESP_LOGW(TAG, "GSM modem was on in clv4 - switching it off");
+        gsm_power_off();
+    } else {
+        ESP_LOGI(TAG, "GSM modem is off (clv4)");
+    }
+
+    gsm_modem_deinit();
+    vSemaphoreDelete(s_uart_mutex);
+    s_uart_mutex = NULL;
+    return ESP_OK;
 }
 
 esp_err_t gsm_deinit(void)

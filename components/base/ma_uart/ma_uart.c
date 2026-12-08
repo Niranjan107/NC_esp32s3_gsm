@@ -351,6 +351,53 @@ static void remove_extra_spaces(char *str)
 }
 
 /**
+ * @brief Copy src into dst, escaping the characters JSON forbids inside a
+ *        string value.
+ *
+ * Analyser receipts are multi-line, so the raw text carries real line-breaks
+ * (0x0A / 0x0D). Embedded verbatim they produce INVALID JSON - a strict parser
+ * (the server's .NET System.Text.Json) rejects the whole message with
+ * "'0x0A' is invalid within a JSON string", so the reading is never processed
+ * and no auto-print command comes back. We therefore escape here, at the one
+ * place the JSON is built, so every downstream consumer (server, app, BLE,
+ * store-and-forward) receives well-formed JSON. A conforming parser turns the
+ * escapes back into the same characters on read, so the decoded text is
+ * unchanged - only the on-the-wire bytes become valid.
+ *
+ * Output is always NUL-terminated and never split across a partial escape; if
+ * dst runs out of room the text is truncated at a safe boundary.
+ */
+static void json_escape_copy(char *dst, size_t dst_size, const char *src)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t o = 0;
+    if (dst_size == 0) {
+        return;
+    }
+    for (const char *p = src; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') {
+            if (o + 2 >= dst_size) break;      /* need 2 bytes + NUL */
+            dst[o++] = '\\';
+            dst[o++] = (c == '"')  ? '"'  :
+                       (c == '\\') ? '\\' :
+                       (c == '\n') ? 'n'  :
+                       (c == '\r') ? 'r'  : 't';
+        } else if (c < 0x20) {                 /* other control -> \u00XX */
+            if (o + 6 >= dst_size) break;      /* need 6 bytes + NUL */
+            dst[o++] = '\\'; dst[o++] = 'u';
+            dst[o++] = '0';  dst[o++] = '0';
+            dst[o++] = hex[(c >> 4) & 0x0F];
+            dst[o++] = hex[c & 0x0F];
+        } else {
+            if (o + 1 >= dst_size) break;       /* need 1 byte + NUL */
+            dst[o++] = (char)c;
+        }
+    }
+    dst[o] = '\0';
+}
+
+/**
  * @brief Output MA data (JSON + callbacks)
  */
 static void output_ma_data(void)
@@ -358,10 +405,11 @@ static void output_ma_data(void)
     // Update last packet time for diagnosis
     s_last_packet_time = esp_timer_get_time();
 
-    // Clean up the data
+    // Clean up the data, then JSON-escape it so the multi-line receipt's
+    // line-breaks become \n etc. - raw newlines make the server reject the
+    // message as malformed JSON (see json_escape_copy above).
     remove_extra_spaces(s_rx_buffer);
-    strncpy(s_clean_buffer, s_rx_buffer, sizeof(s_clean_buffer) - 1);
-    s_clean_buffer[sizeof(s_clean_buffer) - 1] = '\0';
+    json_escape_copy(s_clean_buffer, sizeof(s_clean_buffer), s_rx_buffer);
 
     // Create JSON (matches Pico2W format)
     int json_len = snprintf(s_json_buffer, sizeof(s_json_buffer),

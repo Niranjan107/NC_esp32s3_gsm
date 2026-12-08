@@ -52,6 +52,8 @@ static const char *KEY_STORE_FORWARD = "sf_on";
 static const char *KEY_LINK_MODE     = "link_mode";
 static const char *KEY_BLE_FORMAT    = "ble_fmt";
 static const char *KEY_MODE_PROFILE  = "mode_prof";
+static const char *KEY_CLOUD_ENABLED = "cloud_en";   // 1=cloud allowed, 0=BLE-only
+static const char *KEY_FW_ID = "fw_id";   // last-booted firmware identity (app hash)
 
 /**
  * Global device configuration structure
@@ -119,6 +121,9 @@ void config_load_defaults(device_config_t *config)
     // BLE format and profile: an unconfigured device is in GSM mode
     config->ble_data_format = DEFAULT_BLE_DATA_FORMAT;
     config->mode_profile = DEFAULT_MODE_PROFILE;
+
+    // Cloud uplink allowed by default (gsm/wifi); clv4 turns it off
+    config->cloud_enabled = DEFAULT_CLOUD_ENABLED;
 
     ESP_LOGI(TAG, "Default configuration loaded");
 }
@@ -206,6 +211,17 @@ esp_err_t config_load_from_nvs(device_config_t *config)
         }
     }
 
+    // Cloud uplink on/off. Absent on a device from before this setting -> on,
+    // except one already left in the clv4 profile, which was meant to be
+    // app-only and keeps its server off.
+    uint8_t cloud_en;
+    err = nvs_get_u8(handle, KEY_CLOUD_ENABLED, &cloud_en);
+    if (err == ESP_OK) {
+        config->cloud_enabled = (cloud_en != 0);
+    } else {
+        config->cloud_enabled = (config->mode_profile != MODE_PROFILE_CLV4);
+    }
+
     // Which connectivity stack to bring up. Absent on any device flashed
     // before this setting existed -> GSM, so an upgrade keeps behaving as it
     // did. The range check matters as much as the presence check: a stale
@@ -283,6 +299,12 @@ esp_err_t config_save_to_nvs(const device_config_t *config)
     err = nvs_set_u8(handle, KEY_MODE_PROFILE, config->mode_profile);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to save mode profile");
+    }
+
+    // Save cloud-uplink flag
+    err = nvs_set_u8(handle, KEY_CLOUD_ENABLED, config->cloud_enabled ? 1 : 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to save cloud-enabled flag");
     }
 
     err = nvs_commit(handle);
@@ -406,6 +428,59 @@ const char *config_mode_profile_name(uint8_t profile)
         case MODE_PROFILE_GSM:  return "gsm";
         default:                return "unknown";
     }
+}
+
+/**
+ * @brief Cloud uplink on/off. false = BLE-only (clv4): the broker is never
+ * started and no reading reaches the server, even with the radio up.
+ */
+esp_err_t config_set_cloud_enabled(bool enabled)
+{
+    g_device_config.cloud_enabled = enabled;
+    return config_save_to_nvs(&g_device_config);
+}
+
+bool config_get_cloud_enabled(void)
+{
+    return g_device_config.cloud_enabled;
+}
+
+esp_err_t config_get_fw_id(char *out, size_t sz)
+{
+    if (!out || sz == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
+    if (err != ESP_OK) {
+        out[0] = '\0';
+        return err;
+    }
+    size_t len = sz;
+    err = nvs_get_str(handle, KEY_FW_ID, out, &len);
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        out[0] = '\0';
+    }
+    return err;
+}
+
+esp_err_t config_set_fw_id(const char *id)
+{
+    if (!id) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_str(handle, KEY_FW_ID, id);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
 }
 
 const char *config_ble_data_mode_name(uint8_t mode)

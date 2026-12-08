@@ -20,6 +20,7 @@
 #ifdef CONFIG_NCLE_WIFI_ENABLE
 #include "wifi_sta.h"
 #include "wifi_sta_task.h"
+#include "wifi_sta_config.h"
 #endif
 
 static const char *TAG = "LINK_MODE";
@@ -132,71 +133,94 @@ static esp_err_t tear_down(uint8_t mode)
  * to exit - and it runs on whatever task delivered the command. For BLE that
  * is the command parser, which must stay responsive: the operator needs to be
  * able to send another command if this one strands them. So the work happens
- * on a short-lived task of its own and the reply goes out first. */
+ * on a short-lived task of its own and the set_mode reply goes out first. */
+static volatile bool s_switching = false;
+
 static void link_switch_task(void *arg)
 {
     uint8_t mode = (uint8_t)(uintptr_t)arg;
+    /* Let the set_mode reply leave before the link it may travel on goes down. */
+    vTaskDelay(pdMS_TO_TICKS(300));
     link_mode_switch(mode);
+    s_switching = false;
     vTaskDelete(NULL);
 }
 
-static void handle_set_link_mode(cJSON *root)
-{
-    cJSON *m = cJSON_GetObjectItem(root, "mode");
-    if (!m || !cJSON_IsString(m) || strlen(m->valuestring) == 0) {
-        send_response("set_link_mode_failed", STATUS_ERR,
-                      "{\"reason\":\"missing_mode\"}");
-        return;
-    }
+#ifdef CONFIG_NCLE_GSM_ENABLE
+/* Booted in clv4 (no radio): the ESP32's reset can wake the modem, which would
+ * then sit idle on the battery. Check once and switch it off. Marked as a
+ * switch in progress so a set_mode arriving meanwhile is told "busy" instead
+ * of opening the modem twice. */
+static volatile uint8_t s_pending = 0xFF;   /* switch asked for meanwhile */
 
+static void modem_off_task(void *arg)
+{
+    (void)arg;
+    gsm_ensure_off();
+    if (s_pending != 0xFF) {
+        uint8_t mode = s_pending;
+        s_pending = 0xFF;
+        link_mode_switch(mode);
+    }
+    s_switching = false;
+    vTaskDelete(NULL);
+}
+#endif
+
+/* cmd_link_select_fn_t for set_mode gsm / wifi / clv4 (see cmd_parser.h). */
+static esp_err_t link_select(const char *link, bool apply, bool *switching)
+{
     uint8_t mode;
-    if (strcmp(m->valuestring, "gsm") == 0) {
+    if (strcmp(link, "gsm") == 0) {
         mode = LINK_MODE_GSM;
-    } else if (strcmp(m->valuestring, "off") == 0) {
-        mode = LINK_MODE_OFF;
+    } else if (strcmp(link, "off") == 0) {
+        mode = LINK_MODE_OFF;          /* clv4: no radio, phone only */
 #ifdef CONFIG_NCLE_WIFI_ENABLE
-    } else if (strcmp(m->valuestring, "wifi") == 0) {
+    } else if (strcmp(link, "wifi") == 0) {
         mode = LINK_MODE_WIFI;
 #endif
     } else {
-        /* Includes "wifi" on a build without WiFi: the app gets a clear
-         * refusal rather than a mode that silently never arrives. */
-        send_response("set_link_mode_failed", STATUS_ERR,
-                      "{\"reason\":\"unknown_mode\"}");
-        return;
+        /* Includes "wifi" on a build without WiFi. */
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    if (s_switching) {
+        return ESP_ERR_NOT_FINISHED;
+    }
+
+    if (!apply) {
+#ifdef CONFIG_NCLE_WIFI_ENABLE
+        /* Not a refusal: wifi with no network saved is allowed, because the
+         * app's flow is "toggle to WiFi, THEN enter the name and password"
+         * (wifi_config, which tests them at once while WiFi is running). The
+         * caller only reports it, so the app knows to show the WiFi screen. */
+        if (mode == LINK_MODE_WIFI) {
+            char ssid[WIFI_STA_SSID_MAX + 1] = {0};
+            char pass[WIFI_STA_PASSWORD_MAX + 1] = {0};
+            if (ncle_wifi_sta_config_load(ssid, pass) != ESP_OK || ssid[0] == '\0') {
+                return ESP_ERR_INVALID_STATE;
+            }
+        }
+#endif
+        return ESP_OK;
     }
 
     if (mode == s_running) {
-        char data[48];
-        snprintf(data, sizeof(data), "{\"mode\":\"%s\",\"state\":\"unchanged\"}",
-                 m->valuestring);
-        send_response("set_link_mode", STATUS_OK, data);
-        return;
+        if (switching) *switching = false;
+        return ESP_OK;
     }
 
-    /* Answer BEFORE switching. Switching away from gsm tears down the link a
-     * cloud-delivered command arrived on, and even over BLE the app should
-     * not wait several seconds for an ack. */
-    char data[48];
-    snprintf(data, sizeof(data), "{\"mode\":\"%s\",\"state\":\"switching\"}",
-             m->valuestring);
-    send_response("set_link_mode", STATUS_OK, data);
-
+    s_switching = true;
     if (xTaskCreate(link_switch_task, "link_switch", 4096,
                     (void *)(uintptr_t)mode, 5, NULL) != pdPASS) {
+        s_switching = false;
         ESP_LOGE(TAG, "could not start the switch task - staying in %s",
                  config_link_mode_name(s_running));
+        if (switching) *switching = false;
+        return ESP_FAIL;
     }
-}
-
-static void handle_get_link_mode(cJSON *root)
-{
-    (void)root;
-    static char data[80];
-    snprintf(data, sizeof(data), "{\"mode\":\"%s\",\"stored\":\"%s\"}",
-             config_link_mode_name(s_running),
-             config_link_mode_name(config_get_link_mode()));
-    send_response("get_link_mode", STATUS_OK, data);
+    if (switching) *switching = true;
+    return ESP_OK;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -205,8 +229,9 @@ static void handle_get_link_mode(cJSON *root)
 
 esp_err_t link_mode_start(void)
 {
-    cmd_parser_register(CMD_SET_LINK_MODE, handle_set_link_mode);
-    cmd_parser_register(CMD_GET_LINK_MODE, handle_get_link_mode);
+    /* The radio is chosen by set_mode gsm / set_mode wifi - there is no
+     * separate link command, so field staff have one setting, not two. */
+    cmd_parser_set_link_select_fn(link_select);
 
 #ifdef CONFIG_NCLE_WIFI_ENABLE
     /* Register the WiFi commands in EVERY mode, not just wifi mode. The
@@ -232,6 +257,15 @@ esp_err_t link_mode_start(void)
 #endif
 
     esp_err_t err = bring_up(mode);
+
+#ifdef CONFIG_NCLE_GSM_ENABLE
+    if (err == ESP_OK && mode == LINK_MODE_OFF) {
+        s_switching = true;
+        if (xTaskCreate(modem_off_task, "modem_off", 4096, NULL, 4, NULL) != pdPASS) {
+            s_switching = false;
+        }
+    }
+#endif
 
     if (err != ESP_OK && mode != LINK_MODE_GSM) {
         /* The stored mode would not start. Fall back to gsm rather than leave
@@ -297,5 +331,26 @@ esp_err_t link_mode_switch(uint8_t mode)
      * the device boots into next time. */
     config_set_link_mode(mode);
     ESP_LOGI(TAG, "mode %s stored", config_link_mode_name(mode));
+    return ESP_OK;
+}
+
+esp_err_t link_mode_request(uint8_t mode)
+{
+#ifdef CONFIG_NCLE_GSM_ENABLE
+    if (s_switching) {
+        /* The clv4 modem check holds the modem; it runs this when done. */
+        s_pending = mode;
+        return ESP_OK;
+    }
+#endif
+    if (mode == s_running) {
+        return ESP_OK;
+    }
+    s_switching = true;
+    if (xTaskCreate(link_switch_task, "link_switch", 4096,
+                    (void *)(uintptr_t)mode, 5, NULL) != pdPASS) {
+        s_switching = false;
+        return ESP_FAIL;
+    }
     return ESP_OK;
 }

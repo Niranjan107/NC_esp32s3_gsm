@@ -49,11 +49,6 @@ extern "C" {
 #define CMD_WIFI_STATUS         "wifi_status"
 #define CMD_WIFI_ERASE          "wifi_erase"
 
-/* Which connectivity stack runs: gsm (default), wifi, or off. Registered by
- * the link_mode component, not handled here. */
-#define CMD_SET_LINK_MODE       "set_link_mode"
-#define CMD_GET_LINK_MODE       "get_link_mode"
-
 // Diagnostics (on-demand): connectivity + counters + WM/MA/printer config
 #define CMD_DIAG                "diag"
 
@@ -72,12 +67,13 @@ extern "C" {
 // Store-and-forward mode: "off" / "flash" / "app" (legacy enable 1/0 also ok)
 #define CMD_SET_STORE_FORWARD   "set_store_forward"
 
-// Product-mode profile shortcut: "clv4", "wifi" or "gsm" - sets format + ble_data
-// + store_forward to a known combo in one command (and reports what it set). It
-// does not switch the radio: that is set_link_mode.
+// Product-mode profile: "gsm" (default), "wifi" or "clv4" - the one delivery
+// command field staff use. Sets format + ble_data + store_forward + cloud to a
+// known combo, and switches the radio: gsm -> GSM, wifi -> WiFi, clv4 -> both
+// off (see cmd_parser_set_link_select_fn).
 #define CMD_SET_MODE            "set_mode"
-// Read all three delivery settings in one line, plus the profile name
-// ("clv4" / "wifi" / "gsm" / "custom").
+// Read the profile name ("clv4" / "wifi" / "gsm" / "custom"), the settings it
+// stands for, the cloud flag, and the radio that is running.
 #define CMD_GET_MODE            "get_mode"
 
 // Offline buffer (store-and-forward) storage
@@ -192,6 +188,30 @@ void cmd_parser_register_output_callback(cmd_output_callback_t callback);
  *         the name is already registered, or all CMD_REG_MAX slots are used.
  */
 bool cmd_parser_register(const char *command, cmd_handler_t handler);
+
+/**
+ * @brief Radio selection used by set_mode gsm / set_mode wifi.
+ *
+ * The parser is shared by every product and knows nothing about radios, so the
+ * component that owns them (link_mode) registers this. Without it set_mode
+ * changes only the delivery settings.
+ *
+ * @param link   "gsm", "wifi" or "off" (clv4: no radio)
+ * @param apply  false: only check the radio can be selected, change nothing.
+ *               true:  start the switch (asynchronously, after the reply).
+ * @param[out] switching  set true when a switch was started, false when that
+ *               radio is already the one running. Only written when apply.
+ * @return ESP_OK; ESP_ERR_NOT_SUPPORTED if this build has no such radio;
+ *         ESP_ERR_NOT_FINISHED while a previous switch is still running.
+ *         With apply=false only: ESP_ERR_INVALID_STATE for wifi with no
+ *         network saved - NOT a refusal, the switch is allowed; set_mode just
+ *         reports "wifi":"not_saved" so the app asks for the details.
+ */
+typedef esp_err_t (*cmd_link_select_fn_t)(const char *link, bool apply,
+                                           bool *switching);
+
+/** @brief Register the radio selection used by set_mode (see above). */
+void cmd_parser_set_link_select_fn(cmd_link_select_fn_t fn);
 
 /**
  * @brief Parse and process a JSON command string

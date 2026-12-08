@@ -94,7 +94,7 @@ void mqtt_svc_set_cmd_callback(mqtt_cmd_cb_t cb);
  *
  * When the BLE data format is `mqtt`, each MERGED reading (identical to the
  * cloud payload) is forwarded here so the app and server see the same bytes.
- * Also carries the flash backlog to the app in store_forward "app" mode.
+ * Also carries stored readings to the app in store_forward "app" mode.
  * No-op in a non-MQTT build.
  */
 void mqtt_svc_set_ble_live_fn(void (*fn)(const char *json, int len));
@@ -102,9 +102,9 @@ void mqtt_svc_set_ble_live_fn(void (*fn)(const char *json, int len));
 /**
  * @brief Register "is a BLE app connected and receiving readings now?".
  *
- * Decides whether a reading taken with the broker down needs storing: in
- * store_forward "app" mode the app delivers it, and with no app it is stored
- * rather than lost. No-op in a non-MQTT build.
+ * With the broker down in store_forward "app" mode, stored readings are sent to
+ * the app while this returns true, and stay in flash while it returns false.
+ * No-op in a non-MQTT build.
  */
 void mqtt_svc_set_app_present_fn(bool (*fn)(void));
 

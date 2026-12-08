@@ -43,7 +43,7 @@ other people's work.
 
 ## Device commands
 
-The 36 commands the device accepts over BLE / USB / MQTT (`set_link_mode`,
+The 42 commands the device accepts over BLE / USB / MQTT (`set_mode`,
 `gsm_enable`, `diag`, ...) are in [commands.md](commands.md).
 
 ## Status LED
