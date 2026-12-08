@@ -508,9 +508,15 @@ static void gsm_task_body(void *arg)
         }
     }
 
-    /* Stopped while retrying - leave cleanly without touching the modem. */
+    /* Stopped while starting (e.g. set_mode wifi during power-on). gsm_init()
+     * may have SUCCEEDED just as the stop came in - modem powered on, esp_modem
+     * DTE (~8 KB) allocated. Leaving without gsm_deinit() kept the modem on in
+     * wifi mode and starved the WiFi TLS handshake of memory (seen on HW
+     * 2026-12-08: mbedtls alloc failures, then BLE malloc failures).
+     * gsm_deinit() is a no-op when init did not complete. */
     if (!s_running) {
         ESP_LOGI(TAG, "GSM task stopped during init retry");
+        gsm_deinit();
         s_task_handle = NULL;
         vTaskDelete(NULL);
         return;
