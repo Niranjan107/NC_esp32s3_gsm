@@ -29,6 +29,7 @@
 
 #include "esp_err.h"
 #include <stdint.h>
+#include <stdbool.h>
 
 /**
  * @brief Bring up the stored mode's stack. Call once during startup.
@@ -74,3 +75,8 @@ uint8_t link_mode_current(void);
  * any switch or clv4 modem check already in progress.
  */
 esp_err_t link_mode_request(uint8_t mode);
+
+/* "Is the server connected?" - lets the wifi-mode GSM modem check wait until
+ * the first TLS handshake is done. Set from main (mqtt_svc_is_connected). */
+typedef bool (*link_mode_ready_fn_t)(void);
+void link_mode_set_cloud_ready_fn(link_mode_ready_fn_t fn);

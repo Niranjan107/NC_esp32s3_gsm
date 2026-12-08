@@ -1663,6 +1663,100 @@ esp_err_t gsm_ensure_off(void)
     return ESP_OK;
 }
 
+/* ---- Light modem check for wifi mode (raw UART, no esp_modem) ----------
+ *
+ * Same job as gsm_ensure_off(), for a boot in wifi mode. esp_modem cannot be
+ * used there: its DTE + UART event task needs ~17-21 KB, and with WiFi and the
+ * MQTT TLS session resident that either starved the TLS handshake (mbedtls
+ * -0x2880) or made esp_modem throw "create uart event task failed" -> abort()
+ * -> crash loop (seen on HW 2026-12-08).
+ *
+ * This uses the plain UART driver with a small RX buffer, no event queue and no
+ * extra task (~1 KB). It is the ONE exception to the "no raw UART" rule at the
+ * top of this file, and it is safe only because esp_modem is not alive: it
+ * refuses to run once gsm_init() has, and link_mode marks a switch in progress
+ * for its whole run so the GSM task cannot start until the driver is deleted. */
+#define GSM_LIGHT_RX_BUF   512
+
+/* Send "AT\r" and return true if "OK" comes back within ~500 ms. */
+static bool light_at_ok(void)
+{
+    uart_flush_input(GSM_UART_NUM);
+    uart_write_bytes(GSM_UART_NUM, "AT\r", 3);
+
+    char buf[64];
+    size_t len = 0;
+    int64_t until = esp_timer_get_time() + 500 * 1000;
+    while (esp_timer_get_time() < until && len < sizeof(buf) - 1) {
+        int n = uart_read_bytes(GSM_UART_NUM, (uint8_t *)buf + len,
+                                sizeof(buf) - 1 - len, pdMS_TO_TICKS(50));
+        if (n > 0) {
+            len += n;
+            buf[len] = '\0';
+            if (strstr(buf, "OK")) return true;
+        }
+    }
+    return false;
+}
+
+esp_err_t gsm_ensure_off_light(void)
+{
+    if (s_initialized || s_dce != NULL) {
+        return ESP_ERR_INVALID_STATE;     /* esp_modem owns the UART */
+    }
+
+    gsm_gpio_init();                      /* PWRKEY idle, for the fallback */
+
+    if (uart_driver_install(GSM_UART_NUM, GSM_LIGHT_RX_BUF, 0, 0, NULL, 0) != ESP_OK) {
+        ESP_LOGW(TAG, "modem check skipped - UART not available");
+        return ESP_FAIL;
+    }
+    const uart_config_t cfg = {
+        .baud_rate  = GSM_UART_BAUD_RATE,
+        .data_bits  = UART_DATA_8_BITS,
+        .parity     = UART_PARITY_DISABLE,
+        .stop_bits  = UART_STOP_BITS_1,
+        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    uart_param_config(GSM_UART_NUM, &cfg);
+    uart_set_pin(GSM_UART_NUM, GSM_UART_TX_PIN, GSM_UART_RX_PIN,
+                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+
+    /* A modem woken by the reset needs several seconds before it answers. */
+    bool on = false;
+    for (int i = 0; i < 15 && !on; i++) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        on = light_at_ok();
+    }
+
+    if (!on) {
+        ESP_LOGI(TAG, "GSM modem is off (wifi)");
+    } else {
+        ESP_LOGW(TAG, "GSM modem was on in wifi - switching it off");
+        ESP_LOGI(TAG, "Power OFF (AT+QPOWD=1)...");
+        uart_write_bytes(GSM_UART_NUM, "AT+QPOWD=1\r", 11);
+        bool off = false;
+        for (int i = 0; i < 15 && !off; i++) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            off = !light_at_ok();
+        }
+        if (off) {
+            ESP_LOGI(TAG, "Power OFF complete (modem stopped answering)");
+        } else {
+            ESP_LOGW(TAG, "Modem still answering after AT+QPOWD - trying PWRKEY");
+            gpio_set_level(GSM_PWRKEY_PIN, 0);
+            vTaskDelay(pdMS_TO_TICKS(800));
+            gpio_set_level(GSM_PWRKEY_PIN, 1);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            ESP_LOGI(TAG, "Power OFF complete");
+        }
+    }
+
+    uart_driver_delete(GSM_UART_NUM);
+    return ESP_OK;
+}
+
 esp_err_t gsm_deinit(void)
 {
     if (!s_initialized) return ESP_OK;

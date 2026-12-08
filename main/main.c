@@ -1554,6 +1554,8 @@ void app_main(void)
     if (mqtt_ret != ESP_OK) {
         ESP_LOGW(TAG, "MQTT Module: start failed (0x%x)", mqtt_ret);
     }
+    // The wifi-mode GSM modem check waits for this before it runs.
+    link_mode_set_cloud_ready_fn(mqtt_svc_is_connected);
 
     // ========================================================================
     // Step 9.7: Firmware self-clean (on every new firmware image) - same as WiFi

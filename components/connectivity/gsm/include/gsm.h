@@ -25,6 +25,9 @@ esp_err_t gsm_init(void);
 esp_err_t gsm_deinit(void);
 /* Switch the modem off if it is on - never switches it on (clv4 at boot). */
 esp_err_t gsm_ensure_off(void);
+/* Same, for a boot in wifi mode: raw UART (~1 KB), no esp_modem. Only while
+ * esp_modem is not alive. */
+esp_err_t gsm_ensure_off_light(void);
 
 /* ===== Power control ===== */
 esp_err_t gsm_power_on(void);

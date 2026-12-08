@@ -209,30 +209,43 @@ sent** (`get_storage_info` shows `"records":0`).
 
 ---
 
-## Keeping the GSM modem off in `clv4`
+## Keeping the GSM modem off in `clv4` and `wifi`
 
-Restarting the ESP32 can wake the GSM modem by itself. In `clv4` it would then
-sit idle and drain the battery. So at every start-up in `clv4` the device asks
-the modem whether it is on, and if it answers, shuts it down with the modem's
-own power-off command (`AT+QPOWD=1`), then checks it stopped answering. The log
-shows one of:
+Restarting the ESP32 can wake the GSM modem by itself (seen on every restart on
+the bench). In `clv4` and `wifi` it would then sit idle and drain the battery.
+So after every start-up in those modes the device asks the modem whether it is
+on, and if it answers, shuts it down with the modem's own power-off command
+(`AT+QPOWD=1`), then checks it stopped answering. The log shows one of:
 
 ```
-GSM: GSM modem is off (clv4)
+GSM: GSM modem is off (clv4)          or  GSM: GSM modem is off (wifi)
 GSM: GSM modem was on in clv4 - switching it off
+GSM: GSM modem was on in wifi - switching it off
 GSM: Power OFF complete (modem stopped answering)
 ```
 
-The same verified power-off is used whenever GSM is switched off (to `wifi` or
-`clv4`).
+**When it runs:**
 
-**Known issue — `wifi` mode.** The start-up check above runs only in `clv4`.
-A restart in `wifi` mode can wake the modem, and nothing switches it off, so it
-stays on (and uses battery) until the next switch to `clv4` or `gsm`. Seen on
-hardware 2026-12-08: after restarts in `wifi`, a later `clv4` boot logged
-`GSM modem was on in clv4 - switching it off`. Fix planned: run the same check
-at start-up in `wifi` mode. Verified on hardware: after a restart in `clv4`, `set_mode gsm` shows
-`Module not responding, trying power-on` — the modem really was off.
+| Mode | Check runs |
+|---|---|
+| `clv4` | straight away at start-up (takes up to ~15 s) |
+| `wifi` | **after the server connects** (`Connected to broker`, normally ~6–8 s). If the server does not connect within **30 s** (wrong WiFi password, no WiFi saved, hotspot off, no internet) it runs anyway |
+
+In `wifi` it waits because the check and the secure server connection both need
+memory at start-up; run together, the server connection failed
+(`PK verify failed with error 0x4290`) and connected 15 s late. In `wifi` the
+check also talks to the modem directly with a small UART driver (~1 KB) instead
+of the full modem library (~20 KB), which does not fit next to WiFi. Measured on
+hardware 2026-12-08: free heap at start-up unchanged (~58.7 KB), server
+connected in 6–8 s, modem off ~7 s later.
+
+A `set_mode` sent while the check itself runs (a few seconds) is answered
+`busy`; send it again a moment later.
+
+The same verified power-off is used whenever GSM is switched off (to `wifi` or
+`clv4`), including a switch sent while the modem is still powering on.
+Verified on hardware: after a restart in `clv4`, `set_mode gsm` shows
+`Module not responding, trying power-on`, so the modem really was off.
 
 ---
 

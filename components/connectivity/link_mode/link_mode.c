@@ -10,6 +10,7 @@
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_timer.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -135,6 +136,21 @@ static esp_err_t tear_down(uint8_t mode)
  * able to send another command if this one strands them. So the work happens
  * on a short-lived task of its own and the set_mode reply goes out first. */
 static volatile bool s_switching = false;
+static portMUX_TYPE s_switch_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Claim "a switch is in progress". Atomic, because the wifi-mode modem check
+ * starts from the timer task while set_mode arrives on the command task. */
+static bool try_begin_switch(void)
+{
+    bool ok = false;
+    taskENTER_CRITICAL(&s_switch_mux);
+    if (!s_switching) {
+        s_switching = true;
+        ok = true;
+    }
+    taskEXIT_CRITICAL(&s_switch_mux);
+    return ok;
+}
 
 static void link_switch_task(void *arg)
 {
@@ -147,16 +163,23 @@ static void link_switch_task(void *arg)
 }
 
 #ifdef CONFIG_NCLE_GSM_ENABLE
-/* Booted in clv4 (no radio): the ESP32's reset can wake the modem, which would
- * then sit idle on the battery. Check once and switch it off. Marked as a
- * switch in progress so a set_mode arriving meanwhile is told "busy" instead
- * of opening the modem twice. */
+/* Booted in clv4 or wifi (GSM not in use): the ESP32's reset can wake the
+ * modem, which would then sit idle on the battery. Check once and switch it
+ * off. Marked as a switch in progress so a set_mode arriving meanwhile is told
+ * "busy" instead of opening the modem twice.
+ *
+ * arg != NULL = wifi mode: use the light raw-UART check. esp_modem needs
+ * ~20 KB, which wifi mode does not have once WiFi + TLS are up (HW 2026-12-08:
+ * TLS alloc failures, then an esp_modem abort() crash loop). */
 static volatile uint8_t s_pending = 0xFF;   /* switch asked for meanwhile */
 
 static void modem_off_task(void *arg)
 {
-    (void)arg;
-    gsm_ensure_off();
+    if (arg != NULL) {
+        gsm_ensure_off_light();
+    } else {
+        gsm_ensure_off();
+    }
     if (s_pending != 0xFF) {
         uint8_t mode = s_pending;
         s_pending = 0xFF;
@@ -165,7 +188,58 @@ static void modem_off_task(void *arg)
     s_switching = false;
     vTaskDelete(NULL);
 }
+
+/* Booted in wifi: the same check, but NOT while the first TLS handshake runs.
+ * Even the light check's task + UART driver (~6 KB) running alongside it made
+ * the handshake fail (HW 2026-12-08: "PK verify failed 0x4290", server 15 s
+ * late). So a 1 s esp_timer - no stack of its own; esp_timer is already running,
+ * unlike FreeRTOS software timers, whose service task alone cost ~5 KB of heap -
+ * waits until the server is connected (or 30 s, e.g. wrong WiFi password: then
+ * there is no TLS to disturb) and only then starts the check. */
+static link_mode_ready_fn_t s_cloud_ready_fn = NULL;
+static esp_timer_handle_t   s_check_timer    = NULL;
+static uint32_t             s_check_ticks    = 0;
+
+#define MODEM_CHECK_WAIT_S   30    /* start anyway after this */
+#define MODEM_CHECK_GIVEUP_S 120   /* a switch kept us busy - stop trying */
+
+static void modem_check_timer_cb(void *arg)
+{
+    (void)arg;
+    s_check_ticks++;
+
+    if (s_check_ticks > MODEM_CHECK_GIVEUP_S) {
+        esp_timer_stop(s_check_timer);
+        return;
+    }
+    if (s_running != LINK_MODE_WIFI) {
+        /* Switched away (to gsm / clv4): those paths handle the modem. */
+        if (!s_switching) esp_timer_stop(s_check_timer);
+        return;
+    }
+    bool ready = s_cloud_ready_fn != NULL && s_cloud_ready_fn();
+    if (!ready && s_check_ticks < MODEM_CHECK_WAIT_S) {
+        return;
+    }
+    if (!try_begin_switch()) {
+        return;                         /* a switch is running - next tick */
+    }
+    if (xTaskCreate(modem_off_task, "modem_off", 4096, (void *)1, 4, NULL) != pdPASS) {
+        s_switching = false;
+        return;                         /* no memory now - next tick */
+    }
+    esp_timer_stop(s_check_timer);      /* one-shot job done (handle kept) */
+}
 #endif
+
+void link_mode_set_cloud_ready_fn(link_mode_ready_fn_t fn)
+{
+#ifdef CONFIG_NCLE_GSM_ENABLE
+    s_cloud_ready_fn = fn;
+#else
+    (void)fn;
+#endif
+}
 
 /* cmd_link_select_fn_t for set_mode gsm / wifi / clv4 (see cmd_parser.h). */
 static esp_err_t link_select(const char *link, bool apply, bool *switching)
@@ -210,7 +284,9 @@ static esp_err_t link_select(const char *link, bool apply, bool *switching)
         return ESP_OK;
     }
 
-    s_switching = true;
+    if (!try_begin_switch()) {
+        return ESP_ERR_NOT_FINISHED;
+    }
     if (xTaskCreate(link_switch_task, "link_switch", 4096,
                     (void *)(uintptr_t)mode, 5, NULL) != pdPASS) {
         s_switching = false;
@@ -259,6 +335,16 @@ esp_err_t link_mode_start(void)
     esp_err_t err = bring_up(mode);
 
 #ifdef CONFIG_NCLE_GSM_ENABLE
+    if (err == ESP_OK && mode == LINK_MODE_WIFI) {
+        const esp_timer_create_args_t targs = {
+            .callback = modem_check_timer_cb,
+            .name     = "modem_chk",
+        };
+        if (esp_timer_create(&targs, &s_check_timer) != ESP_OK ||
+            esp_timer_start_periodic(s_check_timer, 1000 * 1000) != ESP_OK) {
+            ESP_LOGW(TAG, "GSM modem check (wifi) could not be scheduled");
+        }
+    }
     if (err == ESP_OK && mode == LINK_MODE_OFF) {
         s_switching = true;
         if (xTaskCreate(modem_off_task, "modem_off", 4096, NULL, 4, NULL) != pdPASS) {
@@ -346,7 +432,12 @@ esp_err_t link_mode_request(uint8_t mode)
     if (mode == s_running) {
         return ESP_OK;
     }
-    s_switching = true;
+    if (!try_begin_switch()) {
+#ifdef CONFIG_NCLE_GSM_ENABLE
+        s_pending = mode;   /* the wifi modem check just started; it runs this */
+#endif
+        return ESP_OK;
+    }
     if (xTaskCreate(link_switch_task, "link_switch", 4096,
                     (void *)(uintptr_t)mode, 5, NULL) != pdPASS) {
         s_switching = false;
