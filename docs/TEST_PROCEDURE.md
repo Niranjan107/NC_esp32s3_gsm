@@ -460,13 +460,23 @@ GSM: APN 'airtelgprs.com' WORKED
 MQTT_SVC: Connected to broker
 ```
 
-This takes **60 to 90 seconds**. The power cycle is deliberate — the modem
-only looks at the SIM slot when it starts up.
+The SIM is found at the next modem power cycle. The power cycle is deliberate —
+the modem only looks at the SIM slot when it starts up. Every reading saved
+while the SIM was out is then sent, oldest first, with `"stored":true`
+(`Flushed ... buffered left=0`).
+
+| SIM out for | Back on the server within |
+|---|---|
+| less than ~4 minutes (power cycles 1–4, about one a minute) | **1 to 2 minutes** |
+| longer (power cycles every ~5 minutes) | **up to 6 minutes** |
+
+A short `FAULT=no_coverage` / LED code 4 just after the SIM is found is normal —
+the SIM is ready but not yet registered on the network.
 
 | | |
 |---|---|
-| ✅ Pass | Back to the server within 2 minutes, no intervention |
-| ❌ Fail | Still down after 3 minutes — **report this** |
+| ✅ Pass | Back to the server within the time above, no intervention, `buffered left=0` |
+| ❌ Fail | Still down after 7 minutes — **report this** |
 
 ### 3.4 Take a reading again
 

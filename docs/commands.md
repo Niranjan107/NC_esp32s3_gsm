@@ -334,12 +334,20 @@ format. A reading taken with no phone connected is lost.
 |---|---|
 | `stored` | `false` = sent live (server or phone was there when it was taken). `true` = **no path at that moment**, it waited in flash and was sent later — **do not use the arrival time as the reading time** |
 | `NTP_DT` | the board's clock **when the reading was taken**, `"DD/MM/YY HH:MM"` Indian time. `""` = the board did not know the time yet (no internet time and no `set_rtc` since power-on) |
-| `wm` | weight from the weighing machine, `""` if none. A weight older than **3 s** is never attached, so it cannot carry over to the next farmer |
+| `wm` | weight from the weighing machine, `""` if none. A weight older than **3 s** is never attached, so it cannot carry over to the next farmer. A **zero or negative** weight (scale not tared) is never attached either — the log warns `WM weight negative ... scale not tared` |
 | `data` | the analyser's own text, unchanged (its own date/time, if any, is inside here) |
 | `model` | analyser model number |
 
 Both `stored` and `NTP_DT` are fixed at the moment of the reading — a reading
 sent hours later still shows the values from when it was taken.
+
+**One reading per sample.** A continuous analyser (models 3xxx/4xxx, e.g. the
+3006) repeats the same frame every ~0.5 s. Only the **first** copy is sent and
+stored; byte-identical repeats are skipped (counted in `diag` → `"deduped"`).
+A new reading goes out as soon as any value changes. So the log shows many
+`MA data received` lines per sample but the server gets one message — this is
+deliberate. Two different samples with exactly the same values in a row count
+as one.
 
 **FatoCare India LactoSure Eco — model `3006`.** Sends a `( … )` frame of six
 4-digit values (each ÷ 100) and a checksum: **FAT · SNF · CLR · Water% ·

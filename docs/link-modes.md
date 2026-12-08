@@ -224,7 +224,14 @@ GSM: Power OFF complete (modem stopped answering)
 ```
 
 The same verified power-off is used whenever GSM is switched off (to `wifi` or
-`clv4`). Verified on hardware: after a restart in `clv4`, `set_mode gsm` shows
+`clv4`).
+
+**Known issue — `wifi` mode.** The start-up check above runs only in `clv4`.
+A restart in `wifi` mode can wake the modem, and nothing switches it off, so it
+stays on (and uses battery) until the next switch to `clv4` or `gsm`. Seen on
+hardware 2026-12-08: after restarts in `wifi`, a later `clv4` boot logged
+`GSM modem was on in clv4 - switching it off`. Fix planned: run the same check
+at start-up in `wifi` mode. Verified on hardware: after a restart in `clv4`, `set_mode gsm` shows
 `Module not responding, trying power-on` — the modem really was off.
 
 ---
