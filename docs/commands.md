@@ -496,8 +496,8 @@ Reply (chart set):
   "fatConditionalRate":0.15,"snfConditionalRate":0.15,"calibration":1.030,
   "unit":"ltr","density":1.030,"rejectFatBelow":3.00,"rejectSnfBelow":6.00 }}
 ```
-Reply (no chart yet — still reports calibration/unit/density):
-`…"data":{"valid":false,"calibration":1.030,"unit":"ltr","density":1.030}`.
+Reply (no chart yet — still reports calibration/unit/density **and the reject limits**):
+`…"data":{"valid":false,"calibration":1.030,"unit":"ltr","density":1.030,"rejectFatBelow":3.00,"rejectSnfBelow":6.00}`.
 
 > Unit conversion **and** calibration apply only to the **WM-sourced** quantity (encoded models). Models
 > that carry their own quantity (labeled receipts, 4750, 5002) use it as-is — neither step is applied.

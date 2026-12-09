@@ -230,10 +230,12 @@ static void handle_get_rate(cJSON *root)
     if (!s_chart.valid) {
         /* No chart yet, but still report the calibration/unit so they can be
          * read and verified before a chart is sent. */
-        char nc[96];
+        char nc[160];
         snprintf(nc, sizeof(nc),
-                 "{\"valid\":false,\"calibration\":%.3f,\"unit\":\"%s\",\"density\":%.3f}",
-                 pricing_calibration(), s_unit_kg ? "kg" : "ltr", s_density);
+                 "{\"valid\":false,\"calibration\":%.3f,\"unit\":\"%s\",\"density\":%.3f,"
+                 "\"rejectFatBelow\":%.2f,\"rejectSnfBelow\":%.2f}",
+                 pricing_calibration(), s_unit_kg ? "kg" : "ltr", s_density,
+                 s_fat_threshold, s_snf_threshold);
         send_response("get_rate_config", STATUS_OK, nc);
         return;
     }
