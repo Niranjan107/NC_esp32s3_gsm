@@ -242,7 +242,7 @@ mode (`set_mode`) are **not** affected.
 
 | Command | Syntax |
 |---|---|
-| Print | `{"command":"print_receipt","data":"Text to print","printed":false}#` |
+| Print | `{"command":"print_receipt","data":"Text to print","uid":"<reading uid>","printed":false}#` |
 | Status | `{"command":"check_printer_status"}#` |
 | Reprint last | `{"command":"reprint_last_receipt"}#` |
 
@@ -253,8 +253,9 @@ mode (`set_mode`) are **not** affected.
 `print_receipt` prints in the **small font (Font B)** — the same size as the
 offline receipt. The app can still switch to the large font with `|G` in the text.
 
-**Duplicate-print guard.** Pass the reading's `printed` flag (from the reading, see
-§'What a reading looks like') into `print_receipt`. If it is **`true`**, the connector
+**Duplicate-print guard.** Pass the reading's `printed` flag and `uid` (from the reading, see
+§'What a reading looks like') into `print_receipt`. `uid` is optional — it is only
+echoed back in the refusal, so the app knows which reading was skipped. If it is **`true`**, the connector
 **refuses to print** and replies **`print_receipt_duplicate`** (`status_code` 0,
 `data:{"uid","reason":"already_printed"}`). This stops the real problem: a board that
 collected **hundreds of readings offline** already printed each slip itself (those readings

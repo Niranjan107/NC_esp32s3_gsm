@@ -843,6 +843,8 @@ they still work.
 | ☐ | `{"command":"reprint_last_receipt"}#` **before** printing anything since power-on | `reprint_fail_no_receipt` — nothing to reprint yet |
 | ☐ | `{"command":"print_receipt","data":"TEST RECEIPT 123"}#` | The printer prints **TEST RECEIPT 123** in the **small font** (same size as the offline receipt); reply `print_receipt_success` |
 | ☐ | `{"command":"reprint_last_receipt"}#` | The printer prints **TEST RECEIPT 123** again; reply `reprint_success` |
+| ☐ | `{"command":"print_receipt","data":"DUP TEST","uid":"test-1","printed":true}#` | **Nothing prints**; reply `print_receipt_duplicate` with `{"uid":"test-1","reason":"already_printed"}` |
+| ☐ | `{"command":"print_receipt","data":"DUP TEST","uid":"test-1","printed":false}#` | Prints **DUP TEST**; reply `print_receipt_success` |
 
 ### 8.5 Mode (`set_mode`) — where readings go and which radio runs
 
@@ -1090,6 +1092,28 @@ Set the wrong analyser model (or feed garbage), then take a reading.
 > No printer on the bench? The board also **dumps the receipt into the log** after every print:
 > look for `---- RECEIPT (what the printer prints) ----` — you can read the whole slip there.
 
+### 9.11 Reading ID (`uid`) and `printed` flag — no double slips
+
+Every milk reading carries a unique `uid` and a `printed` flag. `printed:true` means the
+board already printed the slip itself, so nobody should print it again. Watch the server
+side on MQTT: subscribe to `clv4/<id>/data`.
+
+| ✓ | Do | Expect |
+|---|---|---|
+| ☐ | Offline (9.1), MA model **1001**, send a reading | Slip prints. Log: `MA stamp: stored=true ... uid=<id>-<random>-00000001` |
+| ☐ | Still offline, MA model **2002** (FAT only), send a reading | **No slip** (`NOT PRICED - model sends no SNF`). Log: `uid=...-00000002` |
+| ☐ | Go back online (SIM in / app away) — wait for `Connected to broker` | Both readings arrive on `clv4/<id>/data`: the 1001 one with `"printed":true`, the 2002 one with **`"printed":false`**, different `uid`s, both `"stored":true` |
+| ☐ | Online, send one more 1001 reading | `"stored":false`, `"printed":false`, the board prints **nothing** itself |
+| ☐ | `{"command":"print_receipt","data":"Test","printed":true}#` | `print_receipt_duplicate`, `"reason":"already_printed"` — **nothing prints** |
+| ☐ | `{"command":"print_receipt","data":"Test","printed":false}#` | `print_receipt_success`, "Test" prints |
+
+> The `uid` counter starts again at `00000001` after a restart, but the random middle part
+> changes, so a `uid` never repeats.
+>
+> If the server sends `print_receipt` **without** a `printed` field for a reading that came
+> in with `"printed":true`, the board prints it again — that is a server/app issue (it must
+> skip those readings or pass `"printed":true`), not a board fault.
+
 ---
 
 ## Section 10 — FatoCare analyser, model 3006 (15 minutes)
@@ -1214,6 +1238,7 @@ Tester: ______________
 | 8.5 clv4 restart: modem stays off | ☐ Pass ☐ Fail | |
 | 8.5 Individual settings blocked | ☐ Pass ☐ Fail | |
 | 8 All commands (8.1–8.11) | ☐ Pass ☐ Fail | Failed commands: ______ |
+| 9.11 uid + printed flag, duplicate print refused | ☐ Pass ☐ Fail | |
 | 10.1 FatoCare 3006: six values read | ☐ Pass ☐ Fail | |
 | 10.2 FatoCare 3006: slip has the extra rows | ☐ Pass ☐ Fail | |
 | 10.3 Other analysers' slips unchanged | ☐ Pass ☐ Fail | |
