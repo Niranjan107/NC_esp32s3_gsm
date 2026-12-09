@@ -548,9 +548,14 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
      *-----------------------------------------------------------------------*/
     else if (strcmp(cmd, CMD_GET_BATTERY_STATUS) == 0) {
 #ifdef CONFIG_NCLE_BATTERY_ENABLE
-        uint8_t pct = battery_get_percentage();
-        static char batt_data[16];
-        snprintf(batt_data, sizeof(batt_data), "{\"pct\":%d}", pct);
+        /* "state" tells charging / no_battery / battery apart (WiFi product
+         * 2.0.0.1014). pct: 0 with no battery; while charging, the last %
+         * measured on battery - the charger lifts the voltage-based reading. */
+        battery_charge_state_t cs = battery_get_charge_state();
+        uint8_t pct = battery_get_display_percentage();
+        static char batt_data[48];
+        snprintf(batt_data, sizeof(batt_data), "{\"pct\":%d,\"state\":\"%s\"}",
+                 pct, battery_charge_state_str(cs));
         send_response("battery", STATUS_OK, batt_data);
 #else
         send_response("battery_not_enabled", STATUS_ERR, NULL);
@@ -575,6 +580,20 @@ void parse_and_process_commands(char *json_str, int json_len, cmd_source_t sourc
         if (data_item == NULL || !cJSON_IsString(data_item)) {
             ESP_LOGE(TAG, "Missing 'data' field for print_receipt");
             send_response("print_receipt_fail", STATUS_ERR, NULL);
+        } else if (cJSON_IsTrue(cJSON_GetObjectItem(root, "printed"))) {
+            // Duplicate-print guard. The connector already printed this reading's
+            // offline slip itself ("printed":true), so refuse - otherwise, when a
+            // batch of offline readings flushes on reconnect, the server/app would
+            // re-send a print for every one of them (a long duplicate print run).
+            // (Online readings carry "printed":false and still print. A rare QoS-1
+            // re-send printing once more is acceptable, so uid is not deduped here.)
+            cJSON *juid = cJSON_GetObjectItem(root, "uid");
+            const char *uid = (cJSON_IsString(juid) && juid->valuestring[0])
+                                  ? juid->valuestring : "";
+            ESP_LOGW(TAG, "print_receipt refused - already printed (uid=%s)", uid);
+            char d[80];
+            snprintf(d, sizeof(d), "{\"uid\":\"%s\",\"reason\":\"already_printed\"}", uid);
+            send_response("print_receipt_duplicate", STATUS_OK, d);
         } else {
             // T3 - the app's print data is back. mark_once so the FIRST chunk
             // of a multi-chunk receipt sets it, not the last.
@@ -1608,8 +1627,10 @@ static void process_self_diagnosis(void)
 #ifdef CONFIG_NCLE_BATTERY_ENABLE
     battery_info_t batt_info;
     battery_get_info(&batt_info);
-    static char batt_str[64];
-    snprintf(batt_str, sizeof(batt_str), "%lumV (%d%%)", batt_info.voltage_mv, batt_info.percentage);
+    static char batt_str[80];
+    snprintf(batt_str, sizeof(batt_str), "%lumV (%d%%) %s", batt_info.voltage_mv,
+             battery_get_display_percentage(),
+             battery_charge_state_str(battery_get_charge_state()));
     const char *battery_status = batt_str;
 #else
     const char *battery_status = "disabled";
@@ -1700,12 +1721,13 @@ static void process_diag(void)
     const char *bd_name = config_ble_data_mode_name(config_get_ble_data_mode());
     const char *sf_name = config_store_forward_name(config_get_store_forward());
 
-    // Battery snapshot - same "battery":{"pct":...} as the WiFi product, so a
-    // periodic diag poll also carries the charge level. (The WiFi product adds
-    // "state" from its charge-detect pins; that is not ported to GSM yet.)
+    // Battery snapshot - same {"pct","state"} shape as get_battery_status (and
+    // the WiFi product), so a periodic diag poll also carries the charge level.
     static char batt_json[48];
 #ifdef CONFIG_NCLE_BATTERY_ENABLE
-    snprintf(batt_json, sizeof(batt_json), "{\"pct\":%d}", battery_get_percentage());
+    snprintf(batt_json, sizeof(batt_json), "{\"pct\":%d,\"state\":\"%s\"}",
+             battery_get_display_percentage(),
+             battery_charge_state_str(battery_get_charge_state()));
 #else
     snprintf(batt_json, sizeof(batt_json), "{\"enabled\":false}");
 #endif

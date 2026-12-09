@@ -23,6 +23,7 @@
 #include "wm_capture.h"           /* merge settled WM weight into the MA message */
 #include "local_pricing.h"        /* standalone offline extract+print (Part 1) */
 #include "ncle_time.h"            /* NTP clock stamp (NTP_DT) for each reading */
+#include "esp_random.h"           /* esp_random() - HW RNG for the per-boot uid base */
 
 /* Settings from base's `config`. Forward-declared rather than including
  * device_config.h, which pulls in the UART port types this layer has no business
@@ -70,6 +71,16 @@ static const char *TAG = "MQTT_SVC";
  * client connects, so the broker publishes exactly this if the device drops. */
 #define STATUS_ONLINE_JSON   "{\"status\":\"online\"}"
 #define STATUS_OFFLINE_JSON  "{\"status\":\"offline\"}"
+
+/* Per-record unique id. No RTC and maybe never any WiFi/GSM/NTP, so the id cannot
+ * use the clock. It must also never repeat across reboots and must survive an
+ * NVS erase - so it uses NO persistent storage either. Instead: a 64-bit random
+ * base drawn ONCE per power-on from the hardware RNG, plus a per-reading counter
+ * that resets each boot. uid = "<device-id>-<boot-random>-<counter>". Same boot
+ * -> counter differs; different boots -> the 64-bit random differs (collision
+ * odds ~1 in 1e18 over the board's life). Nothing to persist, nothing to erase. */
+static uint64_t s_uid_boot = 0;             /* random base, set once per boot */
+static uint32_t s_uid_seq  = 0;             /* per-reading counter, resets each boot */
 
 /* Topics/identity */
 static char s_device_id[16];
@@ -194,6 +205,24 @@ static void build_ids(void)
     snprintf(s_resp_topic,  sizeof(s_resp_topic),  "clv4/%s/resp",   s_device_id);
     snprintf(s_status_topic,sizeof(s_status_topic),"clv4/%s/status", s_device_id);
     ESP_LOGI(TAG, "Device id=%s  data=%s  cmd=%s", s_device_id, s_data_topic, s_cmd_topic);
+    /* NOTE: the random uid base is NOT drawn here. esp_random() only returns true
+     * randomness once the RF subsystem (WiFi/BT) is running; drawing it this early
+     * could yield a weak/repeatable value and cause cross-boot id collisions. It
+     * is drawn lazily on the first reading instead (uid_base_ready) - by then the
+     * radio is long up, so entropy is full. */
+}
+
+/* Draw this power cycle's random uid base once, on the first reading. Two 32-bit
+ * HW-RNG reads -> a 64-bit base; the per-reading counter resets to 0. Lazy so the
+ * RF subsystem is already up and esp_random() is fully seeded. */
+static void uid_base_ready(void)
+{
+    if (s_uid_boot == 0) {
+        s_uid_boot = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
+        s_uid_seq  = 0;
+        ESP_LOGI(TAG, "Record uid base: %s-%016llx-* (random, per-boot)",
+                 s_device_id, (unsigned long long)s_uid_boot);
+    }
 }
 
 static void mqtt_event_handler(void *args, esp_event_base_t base,
@@ -618,10 +647,18 @@ void mqtt_svc_publish_data(const char *json, int len)
         if (ncle_time_now(dd, sizeof(dd), tt, sizeof(tt))) {
             snprintf(dt, sizeof(dt), "%s %s", dd, tt);
         }
+        /* Per-reading unique id (reserved here - this runs once per ACCEPTED
+         * reading, after the continuous-repeat de-dup above, so a continuous
+         * meter firing the same frame many times/second does not burn ids). */
+        uid_base_ready();                 /* draw the per-boot random base once */
+        uint32_t seq = ++s_uid_seq;
+        char uid[48];
+        snprintf(uid, sizeof(uid), "%s-%016llx-%08lx",
+                 s_device_id, (unsigned long long)s_uid_boot, (unsigned long)seq);
         char stamped[MQTT_MSG_MAX];
         int m = snprintf(stamped, sizeof(stamped),
-                         "%.*s,\"stored\":%s,\"NTP_DT\":\"%s\"%.*s",
-                         MA_PREFIX_LEN, msg.data, live ? "false" : "true", dt,
+                         "%.*s,\"stored\":%s,\"NTP_DT\":\"%s\",\"uid\":\"%s\"%.*s",
+                         MA_PREFIX_LEN, msg.data, live ? "false" : "true", dt, uid,
                          n - MA_PREFIX_LEN, msg.data + MA_PREFIX_LEN);
         if (m > 0) {
             if (m >= (int)sizeof(msg.data)) {
@@ -634,7 +671,8 @@ void mqtt_svc_publish_data(const char *json, int len)
         }
         /* Visible in the serial monitor so NTP_DT can be checked without the
          * broker: empty = clock not set this power cycle at capture time. */
-        ESP_LOGI(TAG, "MA stamp: stored=%s NTP_DT=\"%s\"", live ? "false" : "true", dt);
+        ESP_LOGI(TAG, "MA stamp: stored=%s NTP_DT=\"%s\" uid=%s",
+                 live ? "false" : "true", dt, uid);
     }
 
     /* One decision per reading. Stored -> the delivery loop sends it to the
@@ -654,6 +692,7 @@ void mqtt_svc_publish_data(const char *json, int len)
      * never gated - they are delivered and removed immediately, so they cannot
      * accumulate, and the server stays the authority for anything the box's
      * extractor does not recognise. */
+    bool printed = false;
     if (is_ma) {
         bool offline = !s_connected && !(s_app_present && s_app_present());
         if (offline) {
@@ -664,6 +703,29 @@ void mqtt_svc_publish_data(const char *json, int len)
                          (unsigned long)s_garbage);
                 return;   /* do not store or queue corrupt bytes */
             }
+            /* The connector produced the offline slip for this record itself, so
+             * mark it printed - the app/server must not print it again. Online
+             * records leave as printed:false; whoever prints them dedups by uid. */
+            printed = true;
+        }
+    }
+
+    /* Stamp the print status into the MA record (after the offline print, so it
+     * reflects what actually happened). Injected like the stored/NTP_DT/uid block
+     * above - right after the MA prefix. */
+    if (is_ma) {
+        char stamped2[MQTT_MSG_MAX];
+        int m2 = snprintf(stamped2, sizeof(stamped2), "%.*s,\"printed\":%s%.*s",
+                          MA_PREFIX_LEN, msg.data, printed ? "true" : "false",
+                          n - MA_PREFIX_LEN, msg.data + MA_PREFIX_LEN);
+        if (m2 > 0) {
+            if (m2 >= (int)sizeof(msg.data)) {
+                m2 = (int)sizeof(msg.data) - 1;
+            }
+            memcpy(msg.data, stamped2, m2);
+            msg.data[m2] = '\0';
+            n = m2;
+            msg.len = n;
         }
     }
 

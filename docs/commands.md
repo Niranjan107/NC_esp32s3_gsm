@@ -242,7 +242,7 @@ mode (`set_mode`) are **not** affected.
 
 | Command | Syntax |
 |---|---|
-| Print | `{"command":"print_receipt","data":"Text to print"}#` |
+| Print | `{"command":"print_receipt","data":"Text to print","printed":false}#` |
 | Status | `{"command":"check_printer_status"}#` |
 | Reprint last | `{"command":"reprint_last_receipt"}#` |
 
@@ -252,6 +252,16 @@ mode (`set_mode`) are **not** affected.
 
 `print_receipt` prints in the **small font (Font B)** — the same size as the
 offline receipt. The app can still switch to the large font with `|G` in the text.
+
+**Duplicate-print guard.** Pass the reading's `printed` flag (from the reading, see
+§'What a reading looks like') into `print_receipt`. If it is **`true`**, the connector
+**refuses to print** and replies **`print_receipt_duplicate`** (`status_code` 0,
+`data:{"uid","reason":"already_printed"}`). This stops the real problem: a board that
+collected **hundreds of readings offline** already printed each slip itself (those readings
+carry `"printed":true`); when they flush on reconnect, re-sending a print for each would be
+a long duplicate run. Online readings carry `"printed":false` and print normally. A command
+with **no `printed` field** still prints (back-compatible / testing). *(A rare QoS-1 re-send
+printing once more is acceptable, so it is not deduped.)*
 
 ---
 
@@ -326,14 +336,16 @@ format. A reading taken with no phone connected is lost.
 ### What a reading looks like (server and phone in `mqtt` format)
 
 ```json
-{"device":"ma","stored":false,"NTP_DT":"07/12/26 16:38","wm":"0051.001Kg","data":"Provisional Acknowldgement Slip ...","model":1002}
-{"device":"ma","stored":true,"NTP_DT":"","wm":"","data":"...receipt...","model":1002}
+{"device":"ma","stored":false,"NTP_DT":"07/12/26 16:38","uid":"28848580e56e-a3f91c08b7e45d21-00000011","printed":false,"wm":"0051.001Kg","data":"Provisional Acknowldgement Slip ...","model":1002}
+{"device":"ma","stored":true,"NTP_DT":"","uid":"28848580e56e-a3f91c08b7e45d21-00000012","printed":true,"wm":"","data":"...receipt...","model":1002}
 ```
 
 | Field | Meaning |
 |---|---|
 | `stored` | `false` = sent live (server or phone was there when it was taken). `true` = **no path at that moment**, it waited in flash and was sent later — **do not use the arrival time as the reading time** |
 | `NTP_DT` | the board's clock **when the reading was taken**, `"DD/MM/YY HH:MM"` Indian time. `""` = the board did not know the time yet (no internet time and no `set_rtc` since power-on) |
+| `uid` | **unique id for this reading**, `"<device-id>-<boot-random>-<counter>"`. Uses no clock and no stored counter, so it works offline and survives a reboot or factory erase. Same power-on → the counter differs; each reboot draws a new 64-bit random middle, so numbers never repeat. **Use it to de-duplicate / track readings** (e.g. never print or count the same reading twice) |
+| `printed` | `true` = the connector already printed this reading itself (offline standalone slip). `false` = it did not — the phone/server should print it and **skip any `uid` already printed** |
 | `wm` | weight from the weighing machine, `""` if none. A weight older than **3 s** is never attached, so it cannot carry over to the next farmer. A **zero or negative** weight (scale not tared) is never attached either — the log warns `WM weight negative ... scale not tared` |
 | `data` | the analyser's own text, unchanged (its own date/time, if any, is inside here) |
 | `model` | analyser model number |
