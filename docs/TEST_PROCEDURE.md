@@ -6,7 +6,7 @@ You do not need to know anything about the firmware. Follow the steps in
 order, tick each result, and note anything that does not match. Every step
 says what you should see and what it means if you see something else.
 
-**Time:** about 2 hours 45 minutes for the full set. Section 1 alone is 15 minutes and
+**Time:** about 3 hours for the full set. Section 1 alone is 15 minutes and
 catches most faults.
 
 ---
@@ -1083,6 +1083,90 @@ Set the wrong analyser model (or feed garbage), then take a reading.
 
 ---
 
+## Section 10 — FatoCare analyser, model 3006 (15 minutes)
+
+The FatoCare India LactoSure Eco reports **six** values instead of the usual
+FAT/SNF. This section checks they are read correctly, print on the offline slip,
+and do not change the slip of any other analyser.
+
+Keep the board **offline** as in 9.1 (no server, no phone connected), so it
+prints the slip itself.
+
+### 10.1 Six values read from the frame
+
+Set the model:
+
+```
+{"command":"ma_port_config","model":3006,"baud_rate":9600,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#
+```
+
+> ⚠️ **Match the baud rate on both sides.** If the simulator sends at 1200 while the
+> board listens at 9600, **nothing decodes**. Set the simulator's MA baud to the
+> same value, reconnect, then send.
+
+Send the frame `(04400770253009000280311808038)`. In the log:
+
+```
+local_price: LOCAL-EXTRACT model=3006 FAT=4.40 SNF=7.70 CLR=25.30 WATER=9.00 PROT=2.80 TEMP=31.18 ...
+```
+
+The frame is **six 4-digit numbers ÷ 100** in this order — **FAT, SNF, CLR, Water%,
+Protein%, Temp** — then a 5-digit checksum (the sum of the six; ignored). Here:
+`0440 0770 2530 0900 0280 3118` → 4.40, 7.70, 25.30, 9.00, 2.80, 31.18, and the
+checksum `08038 = 440+770+2530+900+280+3118`.
+
+| | |
+|---|---|
+| ✅ Pass | All six values in `LOCAL-EXTRACT` match the frame |
+| ❌ Fail | No `LOCAL-EXTRACT` line (usually a baud mismatch), or the numbers are wrong |
+
+### 10.2 The 3006 slip prints the six values
+
+The slip from 10.1 has two **extra** rows:
+
+```
+CLR: 25.30        Water: 9.00%
+Protein: 2.80%    Temp: 31.18
+```
+
+| | |
+|---|---|
+| ✅ Pass | The CLR/Water and Protein/Temp rows appear on the 3006 slip |
+| ❌ Fail | Rows missing |
+
+> No printer on the bench? Read the slip in the log after
+> `---- RECEIPT (what the printer prints) ----`.
+
+### 10.3 Other analysers unchanged
+
+Set a labeled model (e.g. `1004`, at its own baud rate) and take a reading. Its
+slip must look **exactly as before** — **no** CLR/Water/Protein/Temp rows. The
+extra rows are for 3006 only.
+
+| | |
+|---|---|
+| ✅ Pass | The 1001–1004 slip has no extra rows |
+| ❌ Fail | Extra rows on a labeled slip |
+
+### 10.4 App print and board print use the same font
+
+The slip the **app** prints (online) uses the **same small font** as the slip the
+**board** prints (offline). Print one of each and compare.
+
+1. Board slip — any offline reading from 10.1 or 10.3.
+2. App slip — connect the app and send `{"command":"print_receipt","data":"Test"}#`.
+
+| | |
+|---|---|
+| ✅ Pass | Both slips are the same small size (Font B) |
+| ❌ Fail | The app slip is noticeably **larger** than the board slip |
+
+> Only the **font size** is shared — the app's text and fields print exactly as it sends them.
+
+When done, set the analyser back to the model actually fitted (`ma_port_config`).
+
+---
+
 ## Result sheet
 
 Board serial number: ______________  Date: ____________
@@ -1121,6 +1205,10 @@ Tester: ______________
 | 8.5 clv4 restart: modem stays off | ☐ Pass ☐ Fail | |
 | 8.5 Individual settings blocked | ☐ Pass ☐ Fail | |
 | 8 All commands (8.1–8.11) | ☐ Pass ☐ Fail | Failed commands: ______ |
+| 10.1 FatoCare 3006: six values read | ☐ Pass ☐ Fail | |
+| 10.2 FatoCare 3006: slip has the extra rows | ☐ Pass ☐ Fail | |
+| 10.3 Other analysers' slips unchanged | ☐ Pass ☐ Fail | |
+| 10.4 App print = board print font | ☐ Pass ☐ Fail | |
 | Device ID (8.1) | | ______________ |
 
 ---
