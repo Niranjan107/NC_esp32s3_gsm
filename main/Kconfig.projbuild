@@ -355,6 +355,36 @@ menu "NCLite CLEV4"
             help
                 Battery voltage at 0% charge (in millivolts).
                 Default: 3000 (single Li-Ion cell cutoff)
+
+        config NCLE_BATTERY_CHARGE_STATUS
+            bool "Read charger status pins (charging / full / no battery)"
+            default y
+            depends on NCLE_BATTERY_ENABLE
+            help
+                Read the battery charger's CHRG and STDBY status pins so the
+                firmware can report charging / full / no-battery instead of a
+                misleading percentage while on USB power. On USB with no battery
+                the sense line sits at ~4.2 V and reads ~100% - these pins tell
+                the truth. If your board does not route these pins, disable this.
+
+        config NCLE_BATTERY_CHRG_GPIO
+            int "Charger CHRG pin GPIO (active low)"
+            default 38
+            range 0 48
+            depends on NCLE_BATTERY_CHARGE_STATUS
+            help
+                GPIO wired to the charger's CHRG output (TP4056 pin 7).
+                Active low (pulled up): LOW = charging. Schematic net BAT_CHRG.
+
+        config NCLE_BATTERY_STDBY_GPIO
+            int "Charger STDBY pin GPIO (active low)"
+            default 37
+            range 0 48
+            depends on NCLE_BATTERY_CHARGE_STATUS
+            help
+                GPIO wired to the charger's STDBY output (TP4056 pin 6).
+                Active low (pulled up): LOW = charge complete (full).
+                Schematic net BAT_STDBY.
     endmenu
 
     menu "Development: Soft UART Smoke Test"

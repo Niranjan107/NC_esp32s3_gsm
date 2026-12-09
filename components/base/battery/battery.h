@@ -105,6 +105,38 @@ typedef enum {
 } battery_status_t;
 
 /**
+ * Charge state, derived from the charger's CHRG/STDBY pins (see
+ * CONFIG_NCLE_BATTERY_CHARGE_STATUS). This is what distinguishes a real
+ * battery level from the ~100% the sense line reads while on USB power.
+ *
+ *   CHRG low            -> CHARGING
+ *   STDBY low           -> FULL
+ *   both high, stable   -> DISCHARGING (on battery, no charger input)
+ *   both oscillating    -> ABSENT (TP4056 cycles with no battery fitted)
+ */
+typedef enum {
+    BATTERY_CHG_UNKNOWN = 0,    // detection disabled / not yet sampled
+    BATTERY_CHG_DISCHARGING,    // running on battery -> the % is the real one
+    BATTERY_CHG_CHARGING,       // USB + battery, charging
+    BATTERY_CHG_FULL,           // USB + battery, charge complete
+    BATTERY_CHG_ABSENT          // no battery fitted (USB only)
+} battery_charge_state_t;
+
+/**
+ * Charger status pins (from Kconfig). Active low, 10K pull-ups on board.
+ */
+#ifdef CONFIG_NCLE_BATTERY_CHRG_GPIO
+#define BATTERY_CHRG_GPIO       CONFIG_NCLE_BATTERY_CHRG_GPIO
+#else
+#define BATTERY_CHRG_GPIO       38
+#endif
+#ifdef CONFIG_NCLE_BATTERY_STDBY_GPIO
+#define BATTERY_STDBY_GPIO      CONFIG_NCLE_BATTERY_STDBY_GPIO
+#else
+#define BATTERY_STDBY_GPIO      37
+#endif
+
+/**
  * Battery information structure
  */
 typedef struct {
@@ -221,6 +253,29 @@ void battery_set_divider_ratio(float ratio);
  * @return Raw ADC value (0-4095 for 12-bit ADC)
  */
 uint32_t battery_get_raw_adc(void);
+
+/**
+ * @brief Get the current charge state (charging / full / discharging / absent).
+ *
+ * Derived from the charger CHRG/STDBY pins by a background sampler. Returns
+ * BATTERY_CHG_UNKNOWN when CONFIG_NCLE_BATTERY_CHARGE_STATUS is disabled.
+ */
+battery_charge_state_t battery_get_charge_state(void);
+
+/**
+ * @brief Short word for a charge state, for JSON/logs.
+ * @return "discharging" / "charging" / "full" / "no_battery" / "unknown".
+ */
+const char *battery_charge_state_str(battery_charge_state_t state);
+
+/**
+ * @brief Battery % to show the user / app.
+ *
+ * On battery: the measured %. While charging: the last % measured on battery
+ * (the charger lifts the voltage, so the measured % reads too high); if none
+ * was measured since boot, the measured %. No battery fitted: 0.
+ */
+uint8_t battery_get_display_percentage(void);
 
 #ifdef __cplusplus
 }

@@ -68,6 +68,10 @@
 #include "esp_log.h"
 #include <string.h>
 #include <stdio.h>
+#ifdef CONFIG_NCLE_BATTERY_CHARGE_STATUS
+#include "driver/gpio.h"
+#include "esp_timer.h"
+#endif
 
 static const char *TAG = "BATTERY";
 
@@ -390,6 +394,172 @@ static const char* status_to_string(battery_status_t status)
  *
  * CALLED FROM: app_main() in main.c
  */
+#ifdef CONFIG_NCLE_BATTERY_CHARGE_STATUS
+/* ===========================================================================
+ * Charger status (CHRG / STDBY) -> charge state
+ * ===========================================================================
+ * The battery sense line reads ~4.2 V whenever USB power is present, whether a
+ * full battery is fitted or none at all - so voltage alone cannot tell them
+ * apart. The charger's two open-drain status pins can (active low, 10K pull-ups
+ * on board):
+ *
+ *   CHRG low            -> charging
+ *   STDBY low           -> charge complete (full)
+ *   both high, stable   -> no charger input -> running on battery
+ *   both toggling       -> no battery fitted (the TP4056 recharge-cycles when
+ *                          there is nothing to hold the BAT node, blinking both
+ *                          pins every few seconds)
+ *
+ * A small esp_timer samples the pins every 250 ms so the toggling case can be
+ * told apart from a stable level. The result is cached and read lock-free.
+ */
+#define CHG_SAMPLE_MS      250
+/* "No battery": on USB power but the cell reads near-empty (~0%). A real cell
+ * being charged is never down here; with no cell fitted the sense node sits at
+ * this low voltage. 3100mV is just above the 3000mV "empty" (0%) threshold. */
+#define NO_BATT_MV         3100
+/* Near end-of-charge the TP4056 alternates CHRG/STDBY every cycle, so the raw
+ * state flaps charging<->full. Only commit a new state once it has held this
+ * long, so the reported state (and the log) is steady, not flapping at 4 Hz. */
+#define STATE_DEBOUNCE_TICKS 12           /* 12 * 250ms = 3 s */
+
+static volatile battery_charge_state_t s_chg_state = BATTERY_CHG_UNKNOWN;
+static esp_timer_handle_t s_chg_timer = NULL;
+
+/* Last % measured while running on the battery (no USB), or -1 if not yet
+ * measured since boot. While charging, the charger lifts the sense line to
+ * ~4.2 V, so the voltage-based % reads too high (HW 2026-10-14: 89% -> 96%).
+ * battery_get_display_percentage() shows this value instead. */
+#define REAL_PCT_REFRESH_TICKS 40         /* 40 * 250ms = 10 s */
+static volatile int s_last_real_pct = -1;
+
+static void chg_sample_cb(void *arg)
+{
+    (void)arg;
+
+    int chrg  = gpio_get_level(BATTERY_CHRG_GPIO);   /* 0 = charging */
+    int stdby = gpio_get_level(BATTERY_STDBY_GPIO);  /* 0 = full     */
+    uint32_t mv = battery_get_voltage_mv();
+    bool power = (chrg == 0 || stdby == 0);          /* charger active -> USB in */
+
+    /* "No battery": on USB power but the cell reads near-empty (~0%). A real
+     * cell being charged is never down at empty; with no cell fitted the sense
+     * node sits there. `power` keeps a genuinely empty cell running on battery
+     * (no USB) classed as "discharging", not "no battery". */
+    /* Three simple states: charging (on USB with a cell) / no_battery (on USB
+     * but reads ~0%) / battery (running on the cell, no USB). */
+    battery_charge_state_t inst;
+    if (power && mv < NO_BATT_MV) {
+        inst = BATTERY_CHG_ABSENT;        /* on USB but ~0% -> no cell        */
+    } else if (power) {
+        inst = BATTERY_CHG_CHARGING;      /* on USB with a cell               */
+    } else {
+        inst = BATTERY_CHG_DISCHARGING;   /* both pins high -> on battery      */
+    }
+    (void)stdby;
+
+    /* Debounce: a new state must hold for STATE_DEBOUNCE_TICKS before it is
+     * committed, so the charging<->full dither near full does not flap the
+     * reported state. While it dithers, neither candidate reaches the count,
+     * so the committed state simply holds (it is still topping off). */
+    static battery_charge_state_t cand = BATTERY_CHG_UNKNOWN;
+    static int cand_ticks = 0;
+    if (inst == cand) {
+        if (cand_ticks < 1000) cand_ticks++;
+    } else {
+        cand = inst;
+        cand_ticks = 1;
+    }
+
+    if (cand_ticks >= STATE_DEBOUNCE_TICKS && s_chg_state != cand) {
+        s_chg_state = cand;
+        ESP_LOGI(TAG, "Charge state: %s (%lumV)", battery_charge_state_str(cand), mv);
+    }
+
+    /* On battery the voltage-based % is the real one: remember it (at once on
+     * entering the state, then every 10 s) for display while charging.
+     * Also require the pins to say "no USB" right now (inst): for the 3 s
+     * debounce after a plug-in the committed state is still DISCHARGING while
+     * the charger already lifts the voltage, and saving then gave a too-high %
+     * (HW 2026-12-09: 83% on battery -> 88% after replug). */
+    static int real_ticks = 0;
+    if (s_chg_state == BATTERY_CHG_DISCHARGING && inst == BATTERY_CHG_DISCHARGING) {
+        if (s_last_real_pct < 0 || ++real_ticks >= REAL_PCT_REFRESH_TICKS) {
+            real_ticks = 0;
+            s_last_real_pct = voltage_to_percentage(mv);
+        }
+    } else {
+        real_ticks = REAL_PCT_REFRESH_TICKS;   /* refresh at once on unplug */
+    }
+}
+
+static void charge_status_init(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = (1ULL << BATTERY_CHRG_GPIO) | (1ULL << BATTERY_STDBY_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,   /* board also has 10K pull-ups */
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    if (gpio_config(&io) != ESP_OK) {
+        ESP_LOGW(TAG, "charge-status GPIO config failed (CHRG=%d STDBY=%d)",
+                 BATTERY_CHRG_GPIO, BATTERY_STDBY_GPIO);
+        return;
+    }
+    const esp_timer_create_args_t args = {
+        .callback = chg_sample_cb,
+        .name = "batt_chg",
+    };
+    if (esp_timer_create(&args, &s_chg_timer) == ESP_OK) {
+        esp_timer_start_periodic(s_chg_timer, (uint64_t)CHG_SAMPLE_MS * 1000);
+        ESP_LOGI(TAG, "Charge status: CHRG=GPIO%d STDBY=GPIO%d",
+                 BATTERY_CHRG_GPIO, BATTERY_STDBY_GPIO);
+    }
+}
+
+battery_charge_state_t battery_get_charge_state(void)
+{
+    return s_chg_state;
+}
+
+uint8_t battery_get_display_percentage(void)
+{
+    battery_charge_state_t cs = s_chg_state;
+    if (cs == BATTERY_CHG_ABSENT) {
+        return 0;                               /* no cell fitted */
+    }
+    int real = s_last_real_pct;
+    if ((cs == BATTERY_CHG_CHARGING || cs == BATTERY_CHG_FULL) && real >= 0) {
+        return (uint8_t)real;                   /* last real % before USB */
+    }
+    /* On battery, or never measured on battery since boot (booted on USB):
+     * the voltage-based % - possibly high while charging, as before. */
+    return battery_get_percentage();
+}
+#else  /* CONFIG_NCLE_BATTERY_CHARGE_STATUS disabled */
+battery_charge_state_t battery_get_charge_state(void)
+{
+    return BATTERY_CHG_UNKNOWN;
+}
+static inline void charge_status_init(void) { }
+uint8_t battery_get_display_percentage(void)
+{
+    return battery_get_percentage();
+}
+#endif
+
+const char *battery_charge_state_str(battery_charge_state_t state)
+{
+    switch (state) {
+        case BATTERY_CHG_DISCHARGING: return "battery";     /* on the cell    */
+        case BATTERY_CHG_CHARGING:
+        case BATTERY_CHG_FULL:        return "charging";    /* on USB power    */
+        case BATTERY_CHG_ABSENT:      return "no_battery";
+        default:                      return "unknown";
+    }
+}
+
 esp_err_t battery_init(void)
 {
     if (s_initialized) {
@@ -428,6 +598,7 @@ esp_err_t battery_init(void)
                                              &s_cali_handle);
 
     s_initialized = true;
+    charge_status_init();   /* no-op unless CONFIG_NCLE_BATTERY_CHARGE_STATUS */
     ESP_LOGI(TAG, "Battery monitor initialized (divider ratio: %.2f)", s_divider_ratio);
 
     // Log initial reading
@@ -621,10 +792,11 @@ int battery_get_json(char *buffer, size_t buffer_size)
     battery_get_info(&info);
 
     return snprintf(buffer, buffer_size,
-        "{\"device\":\"battery\",\"voltage_mv\":%lu,\"percentage\":%d,\"status\":\"%s\"}",
+        "{\"device\":\"battery\",\"voltage_mv\":%lu,\"percentage\":%d,\"status\":\"%s\",\"state\":\"%s\"}",
         info.voltage_mv,
         info.percentage,
-        status_to_string(info.status)
+        status_to_string(info.status),
+        battery_charge_state_str(battery_get_charge_state())
     );
 }
 

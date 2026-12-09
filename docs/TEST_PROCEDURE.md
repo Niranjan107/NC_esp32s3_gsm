@@ -348,8 +348,17 @@ Expect `"ready"`. Then print something:
 {"command":"get_battery_status"}#
 ```
 
-Expect a percentage. On USB power without a battery fitted this reads 0% —
-that is normal.
+Expect a percentage and a `state`. The charger cuts in when USB is plugged in,
+and unplugging USB also stops the Mac log, so send the command **over MQTT**
+(publish to `clv4/<id>/cmd`, reply on `clv4/<id>/resp`) or from the **phone app**
+for steps 2 and 3.
+
+| ✓ | Do | Expect |
+|---|---|---|
+| ☐ | Battery fitted, USB in, wait 15 s | `"state":"charging"` (boot log: `BATTERY: Charge state: charging`) |
+| ☐ | **Unplug USB**, wait 10 s, send again | `"state":"battery"` and the real %, e.g. `84` — note it |
+| ☐ | **Plug USB back in**, wait 10 s, send again | `"state":"charging"`, `pct` within about 3 of the previous step — it must **not** jump to 95+ |
+| ☐ | No battery fitted, USB only | `"state":"no_battery"`, `"pct":0` |
 
 ---
 
@@ -784,7 +793,7 @@ The full technical detail for each command is in [commands.md](commands.md).
 |---|---|---|
 | ☐ | `{"command":"get_firmware_version"}#` | `{"response_message":"get_firmware_version","status_code":0,"data":"2.1.0.1003"}` — the version on the label |
 | ☐ | `{"command":"ncle_get_unique_id"}#` | `"data":"AABBCCDDEEFF"` — 12 letters/numbers, different on every board. **Write it on the result sheet.** |
-| ☐ | `{"command":"get_battery_status"}#` | `{"response_message":"battery",...,"data":{"pct":85}}` — note the reply name is `battery`. `0` on USB power with no battery is normal |
+| ☐ | `{"command":"get_battery_status"}#` | `{"response_message":"battery",...,"data":{"pct":85,"state":"battery"}}` — note the reply name is `battery`. `0` / `no_battery` on USB power with no battery is normal |
 | ☐ | `{"command":"self_diagnosis"}#` | An acknowledgement, then one line with the firmware version, hardware ID, and the connected state of MA, WM, `Printer_status` and battery |
 | ☐ | `{"command":"set_rtc","datetime":"07/12/26 12:38"}#` (use today's date and time) | `"data":{"datetime":"07/12/26 12:38","source":"app"}`. Log: `Clock set from app`. The next reading has `NTP_DT` filled |
 | ☐ | `{"command":"set_rtc","datetime":"hello"}#` | `status_code -1`, `bad datetime, use DD/MM/YY HH:MM` |
@@ -1248,7 +1257,7 @@ switched on or the cable is plugged in are also normal.
 **`Certificate validated`** repeatedly during a firmware update — normal. Each
 piece of the download opens a fresh secure connection.
 
-**`Battery: 0mV (0%)`** on USB power — normal if no battery is fitted.
+**`Battery: 0mV (0%)`** / `Charge state: no_battery` on USB power — normal if no battery is fitted.
 
 **`OTA partition already valid (state=-1)`** — normal. It means the firmware
 has confirmed itself as working.

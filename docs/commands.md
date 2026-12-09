@@ -183,7 +183,7 @@ port settings are not in it — use `get_current_config` for those.
 {"device":"diag","device_id":"44bd8d68b33a","link":"gsm",
  "gsm":{"connected":true,"sim":"ready","registered":true,"rssi":31,"bars":5,"iccid":"8991...","fault":"ok"},
  "mqtt":{"connected":true,"broker":"wss://...","published":0,"dropped":0,"deduped":0,"buffered":0,"buffer_used_pct":0,"evicted":0},
- "battery":{"pct":90},"ble_data":"auto","ble_format":"mqtt","store_forward":"app"}
+ "battery":{"pct":90,"state":"charging"},"ble_data":"auto","ble_format":"mqtt","store_forward":"app"}
 ```
 
 ### Using a phone hotspot (the usual case in the field)
@@ -271,7 +271,7 @@ printing once more is acceptable, so it is not deduped.)*
 |---|---|---|
 | Device ID | `{"command":"ncle_get_unique_id"}#` | `"AABBCCDDEEFF"` |
 | Version | `{"command":"get_firmware_version"}#` | `"2.1.0.1003"` |
-| Battery | `{"command":"get_battery_status"}#` | `{"pct":85}` |
+| Battery | `{"command":"get_battery_status"}#` | `{"pct":85,"state":"battery"}` |
 | Hardware check | `{"command":"self_diagnosis"}#` | see below |
 | Set the clock | `{"command":"set_rtc","datetime":"07/12/26 12:38"}#` | `{"datetime":"07/12/26 12:38","source":"app"}` |
 
@@ -295,7 +295,21 @@ whichever link is up. Exactly the same as the WiFi product — GSM is just one
 more way to reach the internet time.
 
 **`get_battery_status`** replies under `response_message:"battery"`, not the
-command name.
+command name. `state` is one of:
+
+| `state` | Meaning |
+|---|---|
+| `charging` | USB (or a charger) is plugged in and a battery is fitted |
+| `battery` | running on the battery, no USB |
+| `no_battery` | USB plugged in but no battery fitted — `pct` is `0` |
+| `unknown` | the first ~3 s after power-on, before the charger pins settle |
+
+While `charging`, `pct` shows the **last % measured on battery**, because the
+charger lifts the voltage and the reading would be too high (e.g. 83% on battery
+would read 95%). If the board has not run on battery since power-on, it shows the
+reading on the charger, which can be a little high. On battery the % can wobble
+by about ±3% as the GSM modem draws current. The same `pct` and `state` are in
+`diag` (`"battery":{...}`) and `self_diagnosis`.
 
 **`self_diagnosis`** sends an acknowledgement, then a raw object with firmware
 version, hardware ID, and the connected state of the meters, printer and
