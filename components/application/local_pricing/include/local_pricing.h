@@ -22,8 +22,12 @@ extern "C" {
  * Returns true if the reading was parsed into a usable measurement (at least
  * FAT was found), false if the payload was unparseable - corrupt bytes, a wrong
  * baud rate, or an unsupported model. The caller uses this to avoid buffering
- * garbage to flash while offline. */
-bool local_reading_process(const char *merged_json, int len);
+ * garbage to flash while offline.
+ *
+ * *printed_out (may be NULL) is set true only if a slip was actually sent to
+ * the printer - false for FAT-only meters, which cannot be priced and do not
+ * print. The caller stamps it into the record as "printed". */
+bool local_reading_process(const char *merged_json, int len, bool *printed_out);
 
 /* Register the "local_test" command (extractor self-test). Call once after the
  * command parser is up. */

@@ -33,8 +33,9 @@ static float wm_merged_to_val(const char *s)
     return (*p) ? strtof(p, NULL) : 0.0f;
 }
 
-bool local_reading_process(const char *merged_json, int len)
+bool local_reading_process(const char *merged_json, int len, bool *printed_out)
 {
+    if (printed_out) *printed_out = false;
     if (!merged_json || len <= 0) return false;
 
     cJSON *root = cJSON_ParseWithLength(merged_json, len);
@@ -201,6 +202,7 @@ bool local_reading_process(const char *merged_json, int len)
             src, rate, amount, reject ? "  [REJECT - below threshold]" : "");
         /* ALWAYS print now - chart, analyser, or N/A all produce a slip. */
         receipt_print(&r, qty_final, rate, amount, reject, priced);
+        if (printed_out) *printed_out = true;      /* a slip went to the printer */
     } else {
         /* FAT-only meters (2002/4001/4002) still can't be priced - no SNF - and
          * do not print (kept per the earlier decision; reading is still buffered). */

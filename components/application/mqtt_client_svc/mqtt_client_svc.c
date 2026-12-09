@@ -696,17 +696,17 @@ void mqtt_svc_publish_data(const char *json, int len)
     if (is_ma) {
         bool offline = !s_connected && !(s_app_present && s_app_present());
         if (offline) {
-            if (!local_reading_process(msg.data, n)) {
+            if (!local_reading_process(msg.data, n, &printed)) {
                 s_garbage++;
                 ESP_LOGW(TAG, "offline reading unparseable -> not buffered "
                               "(flash saved, total garbage=%lu)",
                          (unsigned long)s_garbage);
                 return;   /* do not store or queue corrupt bytes */
             }
-            /* The connector produced the offline slip for this record itself, so
-             * mark it printed - the app/server must not print it again. Online
+            /* printed was set by local_reading_process: true only if the
+             * connector actually printed the offline slip (FAT-only meters do
+             * not print -> stays false, so the app may still print it). Online
              * records leave as printed:false; whoever prints them dedups by uid. */
-            printed = true;
         }
     }
 
