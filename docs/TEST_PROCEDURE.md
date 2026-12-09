@@ -529,8 +529,8 @@ Good to know:
 - **Hotspot turned off, or the phone taken away:** readings are saved in the
   device, which retries every 15 s. When the hotspot is back it reconnects by
   itself and sends everything that was saved.
-- **New phone, or hotspot name / password changed:** send `wifi_config` again
-  with the new details.
+- **New phone, or hotspot name / password changed:** send again with the new details:
+  `{"command":"wifi_config","ssid":"YOUR_NETWORK","password":"YOUR_PASSWORD"}#`
 - **Hotspot "connected" but nothing reaches the server:** some phones give a
   broken DNS. The device falls back to public DNS (8.8.8.8 / 1.1.1.1)
   automatically — the log shows `Fallback DNS set`.
@@ -998,6 +998,15 @@ and nothing prints locally.
 
 **You need:** the analyser + weighing machine (or their simulators) and the thermal printer.
 
+**Analyser model commands used in this section** — copy the one you need. The baud
+rate must be the **same as the simulator's** MA baud (1200 below):
+
+| Model | Command |
+|---|---|
+| 1001 (labeled slip, has its own rate) | `{"command":"ma_port_config","model":1001,"baud_rate":1200,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#` |
+| 2001 (FAT + SNF, no own rate) | `{"command":"ma_port_config","model":2001,"baud_rate":1200,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#` |
+| 2002 (FAT only) | `{"command":"ma_port_config","model":2002,"baud_rate":1200,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#` |
+
 ### 9.1 Go offline
 
 Make the board lose the server, and make sure the phone app is **not** connected. The easiest way:
@@ -1025,13 +1034,12 @@ If `"connected":true`, you are online — the reading goes to the server and not
 
 ### 9.3 A normal reading prices and prints
 
-Weigh a positive weight **first**, then take a FAT+SNF reading (e.g. a 2001 or a labeled model).
-
-| ✓ | Expect in the log / on the slip |
-|---|---|
-| ☐ | log `LOCAL-PRICE model=.. src=chart RATE=.. AMOUNT=..` |
-| ☐ | a **full receipt** prints — no freeze, no restart |
-| ☐ | `Amount = Rate × Qty` |
+| ✓ | Do | Expect in the log / on the slip |
+|---|---|---|
+| ☐ | Send `{"command":"ma_port_config","model":1001,"baud_rate":1200,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#` | `ma_config_success` |
+| ☐ | Simulator: send a weight (e.g. `0022.85Kg`), **then** a 1001 reading | log `LOCAL-PRICE model=1001 ... src=chart RATE=.. AMOUNT=..` |
+| ☐ | | a **full receipt** prints — no freeze, no restart |
+| ☐ | | `Amount = Rate × Qty` |
 
 ### 9.4 Quantity unit (kg ↔ litre)
 
@@ -1051,7 +1059,7 @@ The number stays the same; only the label changes.
 
 ### 9.6 No weight → still prints
 
-Take a reading with **no** weight on the scale.
+Simulator: send a 1001 reading with **no** weight before it (wait 5 s after any weight).
 
 | ✓ | Expect |
 |---|---|
@@ -1067,11 +1075,10 @@ Put a negative value on the scale (or simulate `-0005.25Kg`).
 
 ### 9.8 Wrong model / corrupt data is dropped
 
-Set the wrong analyser model (or feed garbage), then take a reading.
-
-| ✓ | Expect in the log |
-|---|---|
-| ☐ | `UNPARSEABLE (no FAT ...)` and `not buffered` — garbage is not stored and not printed |
+| ✓ | Do | Expect in the log |
+|---|---|---|
+| ☐ | Send `{"command":"ma_port_config","model":1001,"baud_rate":9600,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#` (wrong baud — the simulator stays at 1200), then send a 1001 reading | `UNPARSEABLE (no FAT ...)` and `not buffered` — garbage is not stored and not printed |
+| ☐ | Send `{"command":"ma_port_config","model":1001,"baud_rate":1200,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#` to put it back | `ma_config_success` |
 
 ### 9.9 Reject (bad milk)
 
@@ -1084,10 +1091,10 @@ Set the wrong analyser model (or feed garbage), then take a reading.
 
 | ✓ | Do | Expect |
 |---|---|---|
-| ☐ | chart set (9.2), take a reading | `src=chart`, calculated Rate/Amount |
-| ☐ | `{"command":"clear_rate_config"}#`, then a **labeled** reading (1001/5001 — has its own rate) | `src=analyser`, the analyser's rate × qty |
-| ☐ | chart still clear, take a **2001/3xxx** reading (no own rate) | `src=N/A`, slip shows `Rate: N/A  Amount: N/A` |
-| ☐ | re-send the rate chart (9.2) | back to `src=chart` |
+| ☐ | Chart set (9.2), model 1001: send a 1001 reading | `src=chart`, calculated Rate/Amount |
+| ☐ | Send `{"command":"clear_rate_config"}#`, then a 1001 reading (has its own rate) | `src=analyser`, the analyser's rate × qty |
+| ☐ | Send `{"command":"ma_port_config","model":2001,"baud_rate":1200,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#`, then a 2001 reading (no own rate) | `src=N/A`, slip shows `Rate: N/A  Amount: N/A` |
+| ☐ | Re-send the `rate_chart_config` command from 9.2 | back to `src=chart` |
 
 > No printer on the bench? The board also **dumps the receipt into the log** after every print:
 > look for `---- RECEIPT (what the printer prints) ----` — you can read the whole slip there.
@@ -1096,16 +1103,17 @@ Set the wrong analyser model (or feed garbage), then take a reading.
 
 Every milk reading carries a unique `uid` and a `printed` flag. `printed:true` means the
 board already printed the slip itself, so nobody should print it again. Watch the server
-side on MQTT: subscribe to `clv4/<id>/data`.
+side on MQTT: subscribe to `clv4/<id>/data` (e.g. `clv4/44bd8d6a12d6/data`; the id is in
+the boot log line `MQTT_SVC: Device id=...`).
 
 | ✓ | Do | Expect |
 |---|---|---|
-| ☐ | Offline (9.1), MA model **1001**, send a reading | Slip prints. Log: `MA stamp: stored=true ... uid=<id>-<random>-00000001` |
-| ☐ | Still offline, MA model **2002** (FAT only), send a reading | **No slip** (`NOT PRICED - model sends no SNF`). Log: `uid=...-00000002` |
-| ☐ | Go back online (SIM in / app away) — wait for `Connected to broker` | Both readings arrive on `clv4/<id>/data`: the 1001 one with `"printed":true`, the 2002 one with **`"printed":false`**, different `uid`s, both `"stored":true` |
-| ☐ | Online, send one more 1001 reading | `"stored":false`, `"printed":false`, the board prints **nothing** itself |
-| ☐ | `{"command":"print_receipt","data":"Test","printed":true}#` | `print_receipt_duplicate`, `"reason":"already_printed"` — **nothing prints** |
-| ☐ | `{"command":"print_receipt","data":"Test","printed":false}#` | `print_receipt_success`, "Test" prints |
+| ☐ | Offline (9.1). Send `{"command":"ma_port_config","model":1001,"baud_rate":1200,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#`, then a 1001 reading | Slip prints. Log: `MA stamp: stored=true ... uid=<id>-<random>-00000001` |
+| ☐ | Still offline. Send `{"command":"ma_port_config","model":2002,"baud_rate":1200,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#`, then a 2002 reading (e.g. `4.10`) | **No slip** (`NOT PRICED - model sends no SNF`). Log: `uid=...-00000002` |
+| ☐ | Go back online (SIM in, phone app disconnected) — wait for `Connected to broker` | Both readings arrive on `clv4/<id>/data`: the 1001 one with `"printed":true`, the 2002 one with **`"printed":false`**, different `uid`s, both `"stored":true` |
+| ☐ | Online. Send `{"command":"ma_port_config","model":1001,"baud_rate":1200,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#`, then one more 1001 reading | `"stored":false`, `"printed":false`, the board prints **nothing** itself |
+| ☐ | Send `{"command":"print_receipt","data":"Test","uid":"test-1","printed":true}#` | `print_receipt_duplicate`, `{"uid":"test-1","reason":"already_printed"}` — **nothing prints** |
+| ☐ | Send `{"command":"print_receipt","data":"Test","uid":"test-1","printed":false}#` | `print_receipt_success`, "Test" prints |
 
 > The `uid` counter starts again at `00000001` after a restart, but the random middle part
 > changes, so a `uid` never repeats.
@@ -1172,8 +1180,13 @@ Protein: 2.80%    Temp: 31.18
 
 ### 10.3 Other analysers unchanged
 
-Set a labeled model (e.g. `1004`, at its own baud rate) and take a reading. Its
-slip must look **exactly as before** — **no** CLR/Water/Protein/Temp rows. The
+Set a labeled model and take a reading (baud = the simulator's MA baud):
+
+```
+{"command":"ma_port_config","model":1004,"baud_rate":1200,"data_bits":8,"stop_bits":1,"parity":0,"stream":0}#
+```
+
+Its slip must look **exactly as before** — **no** CLR/Water/Protein/Temp rows. The
 extra rows are for 3006 only.
 
 | | |
